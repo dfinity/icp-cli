@@ -80,6 +80,11 @@
       },
       "type": "object"
     },
+    "LauncherVersion": {
+      "description": "A network launcher release, such as v16.1.0-2026-11-20-03-19. The leading v is optional.",
+      "pattern": "^v?[0-9][0-9A-Za-z._-]*$",
+      "type": "string"
+    },
     "Managed": {
       "anyOf": [
         {
@@ -265,11 +270,15 @@
               ]
             },
             "version": {
-              "description": "The version of icp-cli-network-launcher to use. Defaults to the latest released version. Launcher versions correspond to published PocketIC or IC-OS releases.",
-              "type": [
-                "string",
-                "null"
-              ]
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LauncherVersion"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The version of icp-cli-network-launcher to use. Defaults to the latest released version. Launcher versions correspond to published PocketIC or IC-OS releases."
             }
           },
           "type": "object"

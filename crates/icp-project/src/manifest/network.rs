@@ -98,7 +98,7 @@ pub enum ManagedMode {
         dogecoind_addr: Option<Vec<String>>,
         /// The version of icp-cli-network-launcher to use. Defaults to the latest released version. Launcher versions correspond to published PocketIC or IC-OS releases.
         #[serde(skip_serializing_if = "Option::is_none")]
-        version: Option<String>,
+        version: Option<LauncherVersion>,
     },
 }
 
@@ -200,6 +200,63 @@ impl From<RootKeySpec> for String {
             RootKeySpec::Fetch => "fetch".to_string(),
             RootKeySpec::Explicit(bytes) => hex::encode(bytes),
         }
+    }
+}
+
+/// A pinned network launcher version, as written in the manifest: a release
+/// such as `v16.1.0-2026-11-20-03-19`, with the leading `v` optional.
+///
+/// It is checked when the manifest is read because it ends up naming a
+/// directory under the launcher cache, whose launcher binary is then run.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LauncherVersion(String);
+
+impl LauncherVersion {
+    /// The version with its leading `v`, as the launcher's releases name it.
+    pub fn into_normalized(self) -> String {
+        if self.0.starts_with('v') {
+            self.0
+        } else {
+            format!("v{}", self.0)
+        }
+    }
+}
+
+impl TryFrom<String> for LauncherVersion {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let version = LauncherVersion(value);
+        if crate::network::is_launcher_version(&version.clone().into_normalized()) {
+            Ok(version)
+        } else {
+            Err(format!(
+                "invalid launcher version `{}`: expected a released version such as \
+                 `v16.1.0-2026-11-20-03-19` (omit `version` to use the latest)",
+                version.0
+            ))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LauncherVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        LauncherVersion::try_from(String::deserialize(deserializer)?)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for LauncherVersion {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "LauncherVersion".into()
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "description": "A network launcher release, such as v16.1.0-2026-11-20-03-19. The leading v is optional.",
+            "pattern": "^v?[0-9][0-9A-Za-z._-]*$"
+        })
     }
 }
 
@@ -321,6 +378,64 @@ mod tests {
                 }
             }
         };
+    }
+
+    fn launcher_version(yaml_version: &str) -> Result<Option<String>, String> {
+        let yaml = format!("name: my-network\nmode: managed\nversion: {yaml_version}\n");
+        match serde_yaml::from_str::<NetworkManifest>(&yaml).map_err(|e| e.to_string())? {
+            NetworkManifest {
+                configuration: Mode::Managed(Managed { mode }),
+                ..
+            } => match *mode {
+                ManagedMode::Launcher { version, .. } => {
+                    Ok(version.map(LauncherVersion::into_normalized))
+                }
+                ManagedMode::Image { .. } => panic!("expected launcher mode"),
+            },
+            _ => panic!("expected a managed network"),
+        }
+    }
+
+    #[test]
+    fn launcher_version_accepts_releases() {
+        assert_eq!(
+            launcher_version("v16.1.0-2026-11-20-03-19").unwrap(),
+            Some("v16.1.0-2026-11-20-03-19".to_string())
+        );
+        // The leading `v` is optional and supplied when missing.
+        assert_eq!(
+            launcher_version("'12.0.0-2026-04-16-04-20'").unwrap(),
+            Some("v12.0.0-2026-04-16-04-20".to_string())
+        );
+        validate_network_yaml(indoc! {r#"
+                name: my-network
+                mode: managed
+                version: v16.1.0-2026-11-20-03-19
+            "#});
+    }
+
+    #[test]
+    fn launcher_version_rejects_paths() {
+        for bad in [
+            "v16.1.0/../../../../proc/self/cwd/payload",
+            "'v16.1.0\\..\\payload'",
+            "../v16.1.0",
+            "/abs/path",
+            "..",
+            "v..",
+            "v",
+            "latest",
+            "''",
+            "'v1 2'",
+        ] {
+            // `ManagedMode` is untagged, so serde reports a generic mismatch
+            // rather than the version's own message; that it fails is the point.
+            launcher_version(bad).expect_err(bad);
+            assert!(
+                LauncherVersion::try_from(serde_yaml::from_str::<String>(bad).unwrap()).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

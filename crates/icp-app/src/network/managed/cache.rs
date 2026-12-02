@@ -4,12 +4,13 @@ use std::time::{Duration, SystemTime};
 use flate2::bufread::GzDecoder;
 use futures::{StreamExt, TryStreamExt};
 use reqwest::Client;
-use snafu::{ResultExt, Snafu};
+use snafu::{ResultExt, Snafu, ensure};
 use tar::Archive;
 use tracing::debug;
 
 use crate::package::{PackageCachePaths, get_tag, get_tag_with_updater, set_tag_with_updater};
 use icp_project::fs::lock::{LRead, LWrite};
+use icp_project::network::is_launcher_version;
 use icp_project::prelude::*;
 
 const LAUNCHER_NAME: &str = "icp-cli-network-launcher";
@@ -40,9 +41,16 @@ pub fn get_cached_launcher_version(
         };
         version.to_owned()
     } else {
-        assert!(version.starts_with('v'));
         version.to_owned()
     };
+    // Whether named by the caller or read back from the `latest` tag, the
+    // version becomes a directory under the cache whose binary is then run.
+    ensure!(
+        is_launcher_version(&declared_version),
+        InvalidCachedVersionSnafu {
+            version: declared_version
+        }
+    );
     let version_path = paths.launcher_version(&declared_version);
     if version_path.exists() {
         Ok(Some((declared_version, version_path.join(LAUNCHER_NAME))))
@@ -88,6 +96,8 @@ pub enum ReadCacheError {
     LoadTag {
         source: icp_project::fs::json::Error,
     },
+    #[snafu(display("`{version}` is not a valid network launcher version"))]
+    InvalidCachedVersion { version: String },
 }
 
 pub async fn get_latest_launcher_version(client: &Client) -> Result<String, DownloadLauncherError> {
@@ -104,6 +114,10 @@ pub async fn get_latest_launcher_version(client: &Client) -> Result<String, Down
     let tag_name = response["tag_name"]
         .as_str()
         .ok_or_else(|| LatestVersionParseSnafu.build())?;
+    ensure!(
+        is_launcher_version(tag_name),
+        InvalidVersionSnafu { version: tag_name }
+    );
     Ok(tag_name.to_owned())
 }
 
@@ -124,7 +138,12 @@ pub async fn download_launcher_version(
         .context(CreateTagSnafu)?;
         latest
     } else {
-        assert!(version_req.starts_with('v'));
+        ensure!(
+            is_launcher_version(version_req),
+            InvalidVersionSnafu {
+                version: version_req
+            }
+        );
         version_req.to_owned()
     };
     let version_path = paths.launcher_version(&pkg_version);
@@ -273,8 +292,46 @@ pub enum DownloadLauncherError {
     LatestVersionFetch { source: reqwest::Error },
     #[snafu(display("failed to parse latest version response from GitHub"))]
     LatestVersionParse,
+    #[snafu(display("`{version}` is not a valid network launcher version"))]
+    InvalidVersion { version: String },
     #[snafu(display("failed to create package tag"))]
     CreateTag {
         source: icp_project::fs::json::Error,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cached_version_cannot_leave_the_cache() {
+        let dir = camino_tempfile::tempdir().unwrap();
+        let cache = crate::package::open(dir.path().join("cache")).unwrap();
+        cache
+            .with_write(async |paths| {
+                // A real cached version, so that `..` after it resolves.
+                std::fs::create_dir_all(paths.launcher_version("v16.1.0")).unwrap();
+            })
+            .await
+            .unwrap();
+
+        let traversal = "v16.1.0/../../../payload";
+        std::fs::create_dir_all(dir.path().join("payload")).unwrap();
+        let result = cache
+            .with_read(async |paths| get_cached_launcher_version(paths, traversal))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Err(ReadCacheError::InvalidCachedVersion { .. })),
+            "{result:?}"
+        );
+
+        let found = cache
+            .with_read(async |paths| get_cached_launcher_version(paths, "v16.1.0"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.map(|(v, _)| v), Some("v16.1.0".to_string()));
+    }
 }

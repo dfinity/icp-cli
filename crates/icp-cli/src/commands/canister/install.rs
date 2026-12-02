@@ -14,7 +14,7 @@ use tracing::{info, warn};
 use icp_project::operations::{
     candid_compat::{CandidCompatibility, check_candid_compatibility},
     install::{
-        WasmMemoryPersistenceOpt, install_canister, is_eop_canister,
+        InstallOutcome, WasmMemoryPersistenceOpt, install_canister, is_eop_canister,
         resolve_install_mode_and_status,
     },
 };
@@ -25,6 +25,12 @@ use crate::commands::args::{self, ArgsOpt};
 #[derive(Debug, Args)]
 pub(crate) struct InstallArgs {
     /// Specifies the mode of canister installation.
+    ///
+    /// `auto` (the default) installs into an empty canister and upgrades one
+    /// that already has code — except when the canister already runs this
+    /// exact wasm and takes no install arguments, in which case it is left
+    /// running and nothing is installed. Pass `upgrade` to install regardless
+    /// and re-run `post_upgrade`.
     #[arg(long, short, default_value = "auto", value_parser = ["auto", "install", "reinstall", "upgrade"])]
     pub(crate) mode: String,
 
@@ -149,7 +155,7 @@ pub(crate) async fn exec(ctx: &Context, args: &InstallArgs) -> Result<(), anyhow
     }
 
     let canister_display = args.cmd_args.canister.to_string();
-    let (install_mode, status) = resolve_install_mode_and_status(
+    let plan = resolve_install_mode_and_status(
         calls.as_ref(),
         &canister_display,
         &canister_id,
@@ -158,7 +164,7 @@ pub(crate) async fn exec(ctx: &Context, args: &InstallArgs) -> Result<(), anyhow
     .await?;
 
     // Candid interface compatibility check for upgrades
-    if !args.yes && matches!(install_mode, CanisterInstallMode::Upgrade(_)) {
+    if !args.yes && matches!(plan.mode, CanisterInstallMode::Upgrade(_)) {
         match check_candid_compatibility(calls.as_ref(), &canister_id, &wasm).await {
             CandidCompatibility::Compatible | CandidCompatibility::Skipped(_) => {}
             CandidCompatibility::Incompatible(details) => {
@@ -186,19 +192,29 @@ pub(crate) async fn exec(ctx: &Context, args: &InstallArgs) -> Result<(), anyhow
         }
     }
 
-    install_canister(
+    let outcome = install_canister(
         calls.as_ref(),
         &canister_id,
         &canister_display,
         &wasm,
-        install_mode,
-        status,
+        &plan,
         init_args_bytes.as_deref(),
         args.wasm_memory_persistence,
     )
     .await?;
 
-    info!("Canister {canister_display} installed successfully");
+    match outcome {
+        InstallOutcome::Installed => {
+            info!("Canister {canister_display} installed successfully");
+        }
+        InstallOutcome::SkippedUnchanged => {
+            info!(
+                "Canister {canister_display} already runs this wasm and takes no install \
+                 arguments; left running without an upgrade. Pass `--mode upgrade` to \
+                 reinstall it and re-run post_upgrade."
+            );
+        }
+    }
 
     Ok(())
 }

@@ -342,7 +342,7 @@ pub async fn deploy(
                 )
                 .await?;
 
-            let (mode, status) =
+            let plan =
                 resolve_install_mode_and_status(calls.as_ref(), name, &cid, &params.mode).await?;
 
             let env = host.get_environment(environment_selection).await?;
@@ -360,7 +360,7 @@ pub async fn deploy(
                     .as_ref()
                     .map(|a| (ArgsField::Init, a))
             };
-            let manifest_args = match mode {
+            let manifest_args = match plan.mode {
                 CanisterInstallMode::Upgrade(_) => canister_info
                     .upgrade_args
                     .as_ref()
@@ -379,7 +379,7 @@ pub async fn deploy(
                 (None, None) => None,
             };
 
-            Ok::<_, DeployError>((name.clone(), cid, mode, status, args_bytes))
+            Ok::<_, DeployError>((name.clone(), cid, plan, args_bytes))
         }
     }))
     .await?;
@@ -390,7 +390,7 @@ pub async fn deploy(
             calls.clone(),
             canisters
                 .iter()
-                .map(|(name, cid, mode, _, _)| (&**name, *cid, *mode)),
+                .map(|(name, cid, plan, _)| (&**name, *cid, plan.mode)),
             host.artifacts.clone(),
             &phase.reporter(),
         )
@@ -407,7 +407,22 @@ pub async fn deploy(
         &phase.reporter(),
     )
     .await;
-    finish(&phase, result)?;
+    let skipped = finish(&phase, result)?;
+
+    // Say so on the run's own output channel as well as on the skipped tasks:
+    // under a pipe or in CI the live view is hidden, and a canister this deploy
+    // deliberately did not touch is not something to learn about only from a
+    // progress bar nobody saw.
+    if !skipped.is_empty() {
+        notice(
+            reporter,
+            format!(
+                "Already up to date, left running: {}. \
+                 Deploy with `--mode upgrade` to reinstall and re-run post_upgrade.",
+                skipped.iter().format(", ")
+            ),
+        );
+    }
 
     sync(host, params, calls, reporter).await?;
 

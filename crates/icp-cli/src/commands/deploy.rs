@@ -45,6 +45,12 @@ pub(crate) struct DeployArgs {
     pub(crate) names: Vec<String>,
 
     /// Specifies the mode of canister installation.
+    ///
+    /// `auto` (the default) installs into an empty canister and upgrades one
+    /// that already has code — except when the canister already runs this
+    /// exact wasm and takes no install arguments, in which case it is left
+    /// running and nothing is installed. Pass `upgrade` to install regardless
+    /// and re-run `post_upgrade`.
     #[arg(long, short, default_value = "auto", value_parser = ["auto", "install", "reinstall", "upgrade"])]
     pub(crate) mode: String,
 

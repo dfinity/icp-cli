@@ -324,7 +324,9 @@ Install a built WASM to a canister on a network
 
 ###### **Options:**
 
-* `-m`, `--mode <MODE>` — Specifies the mode of canister installation
+* `-m`, `--mode <MODE>` — Specifies the mode of canister installation.
+
+   `auto` (the default) installs into an empty canister and upgrades one that already has code — except when the canister already runs this exact wasm and takes no install arguments, in which case it is left running and nothing is installed. Pass `upgrade` to install regardless and re-run `post_upgrade`.
 
   Default value: `auto`
 
@@ -1038,7 +1040,9 @@ using --args or --args-file:
 
 ###### **Options:**
 
-* `-m`, `--mode <MODE>` — Specifies the mode of canister installation
+* `-m`, `--mode <MODE>` — Specifies the mode of canister installation.
+
+   `auto` (the default) installs into an empty canister and upgrades one that already has code — except when the canister already runs this exact wasm and takes no install arguments, in which case it is left running and nothing is installed. Pass `upgrade` to install regardless and re-run `post_upgrade`.
 
   Default value: `auto`
 

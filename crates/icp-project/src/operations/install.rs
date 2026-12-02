@@ -73,15 +73,38 @@ pub struct InstallManyError {
     names: Vec<String>,
 }
 
-/// Resolve a mode string ("auto", "install", "reinstall", "upgrade") into
-/// a [`CanisterInstallMode`]. For "auto", queries `canister_status` to
-/// determine whether the canister already has code installed.
+/// What the canister's current state says about the install about to happen.
+///
+/// Everything here is read from the one `canister_status` call
+/// [`resolve_install_mode_and_status`] already has to make.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallPlan {
+    /// The mode the install will run in.
+    pub mode: CanisterInstallMode,
+
+    /// The canister's status before the install. An upgrade only has to stop a
+    /// canister that is `Running`.
+    pub status: CanisterStatusType,
+
+    /// Hash of the module the canister runs right now; `None` when it is empty.
+    pub module_hash: Option<Vec<u8>>,
+
+    /// Whether [`Self::mode`] was inferred from the canister's state (`--mode
+    /// auto`) rather than named on the command line. A mode the user named is
+    /// an instruction and is always carried out; only an inferred `Upgrade`
+    /// may be skipped as unchanged. See [`is_unchanged_upgrade`].
+    pub mode_inferred: bool,
+}
+
+/// Resolve a mode string ("auto", "install", "reinstall", "upgrade") into an
+/// [`InstallPlan`]. Queries `canister_status`, which "auto" needs to tell an
+/// empty canister from one already carrying code.
 pub async fn resolve_install_mode_and_status(
     calls: &dyn CanisterCalls,
     canister_name: &str,
     canister_id: &Principal,
     mode: &str,
-) -> Result<(CanisterInstallMode, CanisterStatusType), ResolveInstallModeError> {
+) -> Result<InstallPlan, ResolveInstallModeError> {
     let status = proxy_management::canister_status(
         calls,
         CanisterIdRecord {
@@ -91,17 +114,27 @@ pub async fn resolve_install_mode_and_status(
     .await
     .context(ResolveInstallModeSnafu { canister_name })?;
     let canister_status = status.status;
-    match mode {
-        "auto" => Ok(if status.module_hash.is_some() {
-            (CanisterInstallMode::Upgrade(None), canister_status)
-        } else {
-            (CanisterInstallMode::Install, canister_status)
-        }),
-        "install" => Ok((CanisterInstallMode::Install, canister_status)),
-        "reinstall" => Ok((CanisterInstallMode::Reinstall, canister_status)),
-        "upgrade" => Ok((CanisterInstallMode::Upgrade(None), canister_status)),
+    let module_hash = status.module_hash;
+    let (mode, mode_inferred) = match mode {
+        "auto" => (
+            if module_hash.is_some() {
+                CanisterInstallMode::Upgrade(None)
+            } else {
+                CanisterInstallMode::Install
+            },
+            true,
+        ),
+        "install" => (CanisterInstallMode::Install, false),
+        "reinstall" => (CanisterInstallMode::Reinstall, false),
+        "upgrade" => (CanisterInstallMode::Upgrade(None), false),
         _ => panic!("invalid install mode: {mode}"),
-    }
+    };
+    Ok(InstallPlan {
+        mode,
+        status: canister_status,
+        module_hash,
+        mode_inferred,
+    })
 }
 
 #[derive(Debug, Snafu)]
@@ -111,17 +144,76 @@ pub struct ResolveInstallModeError {
     source: TypedCallError,
 }
 
+/// Whether an install would put back exactly what the canister already runs.
+///
+/// An upgrade that reinstalls the identical module with no arguments is
+/// indistinguishable from doing nothing — except that the upgrade has to stop
+/// the canister first, taking it out of service for the length of the install.
+/// Redeploying a project whose frontend assets changed but whose wasm did not
+/// is the ordinary case, so that outage buys nothing and the upgrade is
+/// skipped.
+///
+/// Three things must hold, and each is a case where the upgrade is *not* a
+/// no-op:
+///
+/// - **the mode was inferred.** `--mode upgrade` is an instruction, not a
+///   guess, and it is also how a caller forces `post_upgrade` to run again.
+/// - **the module hashes match.** Compared against the hash the canister
+///   reports, so a module installed by anything else counts too.
+/// - **no install arguments came with it.** `upgrade_args` can change while
+///   the wasm stays the same, and an upgrade is the only thing that delivers
+///   them. `None` and an explicit `()` both count as none: they encode to the
+///   same empty Candid tuple and carry nothing for `post_upgrade` to act on.
+fn is_unchanged_upgrade(plan: &InstallPlan, wasm: &[u8], init_args: Option<&[u8]>) -> bool {
+    plan.mode_inferred
+        && matches!(plan.mode, CanisterInstallMode::Upgrade(_))
+        && args_are_empty(init_args)
+        && plan.module_hash.as_deref() == Some(Sha256::digest(wasm).as_slice())
+}
+
+/// Whether these install args carry nothing. An absent argument and an
+/// explicit `()` are the same bytes on the wire — the empty Candid tuple —
+/// and `do_install_operation` sends the latter for the former either way.
+fn args_are_empty(init_args: Option<&[u8]>) -> bool {
+    match init_args {
+        None => true,
+        Some(bytes) => bytes == Encode!().unwrap().as_slice(),
+    }
+}
+
+/// Why an install was skipped, as shown on the skipped task.
+const UNCHANGED_REASON: &str = "wasm unchanged";
+
+/// Whether an install actually touched the canister.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallOutcome {
+    /// Code was installed.
+    Installed,
+    /// Nothing was done: the canister already runs this module and no install
+    /// arguments accompanied it. See [`is_unchanged_upgrade`].
+    SkippedUnchanged,
+}
+
 pub async fn install_canister(
     calls: &dyn CanisterCalls,
     canister_id: &Principal,
     canister_name: &str,
     wasm: &[u8],
-    mode: CanisterInstallMode,
-    status: CanisterStatusType,
+    plan: &InstallPlan,
     init_args: Option<&[u8]>,
     wasm_memory_persistence: Option<WasmMemoryPersistenceOpt>,
-) -> Result<(), InstallOperationError> {
-    let mode = match mode {
+) -> Result<InstallOutcome, InstallOperationError> {
+    // Checked before anything else: a skip must not cost the metadata call
+    // `is_eop_canister` makes just below, and must not stop the canister.
+    if is_unchanged_upgrade(plan, wasm, init_args) {
+        debug!(
+            "Canister {canister_name} already runs this module and takes no install \
+             arguments; leaving it alone"
+        );
+        return Ok(InstallOutcome::SkippedUnchanged);
+    }
+
+    let mode = match plan.mode {
         CanisterInstallMode::Upgrade(_) => {
             // if this is a motoko canister using EOP we need to set additional options.
             // If the caller supplied an explicit override, trust it (the CLI layer has
@@ -139,10 +231,10 @@ pub async fn install_canister(
                     wasm_memory_persistence: Some(persistence),
                 }))
             } else {
-                mode
+                plan.mode
             }
         }
-        _ => mode,
+        _ => plan.mode,
     };
 
     debug!(
@@ -156,10 +248,12 @@ pub async fn install_canister(
         canister_name,
         wasm,
         mode,
-        status,
+        plan.status,
         init_args,
     )
-    .await
+    .await?;
+
+    Ok(InstallOutcome::Installed)
 }
 
 async fn do_install_operation(
@@ -321,23 +415,20 @@ async fn stop_and_start_if_upgrade(
 }
 
 /// Installs code to multiple canisters concurrently.
+///
+/// Returns the names of the canisters left alone because they already ran the
+/// module being installed — see [`is_unchanged_upgrade`]. Each one is also
+/// reported as a skipped task, but a caller that wants to say so in a single
+/// line gets the list back.
 pub async fn install_many(
     calls: Arc<dyn CanisterCalls>,
-    canisters: impl IntoIterator<
-        Item = (
-            String,
-            Principal,
-            CanisterInstallMode,
-            CanisterStatusType,
-            Option<Vec<u8>>,
-        ),
-    >,
+    canisters: impl IntoIterator<Item = (String, Principal, InstallPlan, Option<Vec<u8>>)>,
     artifacts: Arc<dyn crate::store_artifact::Access>,
     reporter: &Reporter,
-) -> Result<(), InstallManyError> {
+) -> Result<Vec<String>, InstallManyError> {
     let mut futs = FuturesOrdered::new();
 
-    for (name, cid, mode, status, init_args) in canisters {
+    for (name, cid, plan, init_args) in canisters {
         let task = reporter.task(Task::install(name.clone(), cid));
         let calls = calls.clone();
         let artifacts = artifacts.clone();
@@ -355,8 +446,7 @@ pub async fn install_many(
                     &cid,
                     &name,
                     &wasm,
-                    mode,
-                    status,
+                    &plan,
                     init_args.as_deref(),
                     None,
                 )
@@ -365,20 +455,30 @@ pub async fn install_many(
             .await;
 
             match &result {
-                Ok(()) => task.finish(TaskOutcome::succeeded()),
+                Ok(InstallOutcome::Installed) => task.finish(TaskOutcome::succeeded()),
+                Ok(InstallOutcome::SkippedUnchanged) => task.finish(TaskOutcome::Skipped {
+                    reason: UNCHANGED_REASON.to_string(),
+                }),
                 Err(error) => task.finish(TaskOutcome::failed(error.to_string())),
             }
 
-            result.map_err(|_| name)
+            match result {
+                Ok(InstallOutcome::Installed) => Ok(None),
+                Ok(InstallOutcome::SkippedUnchanged) => Ok(Some(name)),
+                Err(_) => Err(name),
+            }
         });
     }
 
     // Collect the failed canister names; the renderer owns displaying each
     // failure.
     let mut failed: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
     while let Some(res) = futs.next().await {
-        if let Err(name) = res {
-            failed.push(name);
+        match res {
+            Ok(Some(name)) => skipped.push(name),
+            Ok(None) => {}
+            Err(name) => failed.push(name),
         }
     }
 
@@ -386,5 +486,104 @@ pub async fn install_many(
         return InstallManySnafu { names: failed }.fail();
     }
 
-    Ok(())
+    Ok(skipped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The smallest valid module header. Only its hash matters here.
+    const WASM: &[u8] = b"\0asm\x01\0\0\0";
+    const OTHER_WASM: &[u8] = b"\0asm\x01\0\0\0\0";
+
+    fn hash_of(wasm: &[u8]) -> Option<Vec<u8>> {
+        Some(Sha256::digest(wasm).to_vec())
+    }
+
+    /// A plan as `--mode auto` would resolve it for a canister already running
+    /// `wasm`: the case the skip exists for.
+    fn inferred_upgrade_of(wasm: &[u8]) -> InstallPlan {
+        InstallPlan {
+            mode: CanisterInstallMode::Upgrade(None),
+            status: CanisterStatusType::Running,
+            module_hash: hash_of(wasm),
+            mode_inferred: true,
+        }
+    }
+
+    #[test]
+    fn skips_an_inferred_upgrade_that_would_reinstall_the_same_module() {
+        assert!(is_unchanged_upgrade(&inferred_upgrade_of(WASM), WASM, None));
+    }
+
+    #[test]
+    fn installs_when_the_module_differs() {
+        assert!(!is_unchanged_upgrade(
+            &inferred_upgrade_of(OTHER_WASM),
+            WASM,
+            None
+        ));
+    }
+
+    /// `--mode upgrade` is an instruction, and the way to force a
+    /// `post_upgrade` to run again on an unchanged module.
+    #[test]
+    fn installs_when_the_mode_was_named_rather_than_inferred() {
+        let plan = InstallPlan {
+            mode_inferred: false,
+            ..inferred_upgrade_of(WASM)
+        };
+        assert!(!is_unchanged_upgrade(&plan, WASM, None));
+    }
+
+    /// Nothing but an upgrade can be a no-op: a reinstall is asked for
+    /// precisely to discard the state the running module holds.
+    #[test]
+    fn installs_a_reinstall_of_the_same_module() {
+        let plan = InstallPlan {
+            mode: CanisterInstallMode::Reinstall,
+            ..inferred_upgrade_of(WASM)
+        };
+        assert!(!is_unchanged_upgrade(&plan, WASM, None));
+    }
+
+    /// An empty canister reports no module hash, so there is nothing to match
+    /// and `auto` resolves to `Install` anyway.
+    #[test]
+    fn installs_into_an_empty_canister() {
+        let plan = InstallPlan {
+            mode: CanisterInstallMode::Install,
+            module_hash: None,
+            ..inferred_upgrade_of(WASM)
+        };
+        assert!(!is_unchanged_upgrade(&plan, WASM, None));
+    }
+
+    /// An upgrade is the only thing that delivers `upgrade_args`, so one that
+    /// carries them is never a no-op even when the module is identical.
+    #[test]
+    fn installs_when_install_args_accompany_the_module() {
+        let args = Encode!(&42u8).unwrap();
+        assert!(!is_unchanged_upgrade(
+            &inferred_upgrade_of(WASM),
+            WASM,
+            Some(&args)
+        ));
+    }
+
+    /// `init_args: "()"` is boilerplate in plenty of manifests and encodes to
+    /// the same bytes an absent argument does. Neither carries anything for
+    /// `post_upgrade` to act on, so neither blocks the skip.
+    #[test]
+    fn treats_an_explicit_empty_tuple_as_no_args() {
+        let empty = Encode!().unwrap();
+        assert!(args_are_empty(None));
+        assert!(args_are_empty(Some(&empty)));
+        assert!(is_unchanged_upgrade(
+            &inferred_upgrade_of(WASM),
+            WASM,
+            Some(&empty)
+        ));
+    }
 }

@@ -12,12 +12,32 @@ use url::Url;
 use crate::{
     Network,
     manifest::network::{
-        Connected as ManifestConnected, Endpoints, Gateway as ManifestGateway, Mode,
+        Connected as ManifestConnected, Endpoints, Gateway as ManifestGateway, LauncherVersion,
+        Mode,
     },
     project::DEFAULT_LOCAL_NETWORK_PORT,
 };
 
 pub mod access;
+
+/// Whether `version` names a network launcher release, such as
+/// `v16.1.0-2026-11-20-03-19`: a `v`, a digit, then only ASCII letters,
+/// digits, `.`, `_` and `-`, at most 128 characters in all (Docker's limit
+/// for a tag).
+///
+/// A version becomes a directory under the launcher cache and a Docker image
+/// tag, so it must be one path component that cannot climb out of the cache:
+/// no separator can appear, and the leading `v` rules out `.` and `..`.
+pub fn is_launcher_version(version: &str) -> bool {
+    let Some(rest) = version.strip_prefix('v') else {
+        return false;
+    };
+    version.len() <= 128
+        && rest.starts_with(|c: char| c.is_ascii_digit())
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
 
 #[derive(Clone, Debug, PartialEq, JsonSchema, Serialize)]
 pub enum Port {
@@ -256,16 +276,7 @@ impl From<Mode> for Configuration {
                         Some(g) => g.into(),
                         None => Gateway::default(),
                     };
-                    let version = match version {
-                        Some(v) => {
-                            if v.starts_with('v') {
-                                Some(v)
-                            } else {
-                                Some(format!("v{v}"))
-                            }
-                        }
-                        None => None,
-                    };
+                    let version = version.map(LauncherVersion::into_normalized);
                     Configuration::Managed {
                         managed: Managed {
                             mode: ManagedMode::Launcher(Box::new(ManagedLauncherConfig {

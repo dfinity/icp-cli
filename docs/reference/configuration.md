@@ -471,7 +471,7 @@ forms, and `--args` / `--args-file` on `icp deploy` override either of them.
 Declaring either field also means `icp deploy` always upgrades this canister,
 even when its WASM has not changed: an upgrade is the only thing that delivers
 the arguments, and `upgrade_args` can change while the WASM stays the same. A
-canister that declares neither is left running untouched when its WASM is
+canister that declares neither is not upgraded, and not stopped, when its WASM is
 unchanged — see [Unchanged WASM](../concepts/build-deploy-sync.md#unchanged-wasm).
 An explicit `init_args: "()"` counts as declaring no arguments, since it encodes
 to the same empty Candid tuple an absent argument does.

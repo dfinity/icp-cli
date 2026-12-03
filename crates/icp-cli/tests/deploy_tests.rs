@@ -460,7 +460,7 @@ async fn deploy_twice_leaves_an_unchanged_canister_running() {
         .args(["deploy", "--environment", "random-environment"])
         .assert()
         .success()
-        .stderr(contains("Already up to date, left running: my-canister"));
+        .stderr(contains("Already up to date: my-canister"));
 
     // The canister still answers, having never been stopped.
     ctx.icp()
@@ -522,6 +522,58 @@ async fn deploy_mode_upgrade_reinstalls_an_unchanged_canister() {
             "deploy",
             "--mode",
             "upgrade",
+            "--yes",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .success()
+        .stderr(contains("Already up to date").not());
+}
+
+/// Arguments named with `--args` are an instruction too, even an empty `()`
+/// that a manifest's `init_args` would be skipped with: the upgrade happens.
+#[tokio::test]
+async fn deploy_with_empty_args_upgrades_an_unchanged_canister() {
+    let ctx = TestContext::new();
+
+    let project_dir = ctx.create_project_dir("icp");
+    let wasm = ctx.make_asset("example_icp_mo.wasm");
+
+    let pm = formatdoc! {r#"
+        canisters:
+          - name: my-canister
+            build:
+              steps:
+                - type: script
+                  command: cp '{wasm}' "$ICP_WASM_OUTPUT_PATH"
+
+        {NETWORK_RANDOM_PORT}
+        {ENVIRONMENT_RANDOM_PORT}
+    "#};
+
+    write_string(&project_dir.join("icp.yaml"), &pm).expect("failed to write project manifest");
+
+    let _g = ctx.start_network_in(&project_dir, "random-network").await;
+    ctx.ping_until_healthy(&project_dir, "random-network");
+
+    clients::icp(&ctx, &project_dir, Some("random-environment".to_string()))
+        .mint_cycles(10 * TRILLION);
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["deploy", "--environment", "random-environment"])
+        .assert()
+        .success();
+
+    // Same wasm and empty args, but the args were named: the upgrade happens.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "deploy",
+            "my-canister",
+            "--args",
+            "()",
             "--yes",
             "--environment",
             "random-environment",
@@ -742,7 +794,7 @@ async fn deploy_reports_an_unchanged_canister_when_another_install_fails() {
         .args(["deploy", "--yes", "--environment", "random-environment"])
         .assert()
         .failure()
-        .stderr(contains("Already up to date, left running: good"));
+        .stderr(contains("Already up to date: good"));
 }
 
 /// Verifies that `deploy --subnet <id>` routes the canister to the requested subnet.

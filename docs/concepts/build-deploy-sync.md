@@ -107,7 +107,7 @@ When the canister already exists and the WASM has changed:
 
 Stopping the canister before upgrading ensures no messages are being processed during the code swap, preventing potential data inconsistencies.
 
-When the WASM has *not* changed, steps 2 through 4 are skipped: the canister is left running and is never stopped. See [Unchanged WASM](#unchanged-wasm) for the exact rule and how to override it.
+When the WASM has *not* changed, steps 2 through 4 are skipped: nothing is installed and the canister is not stopped, so one that was running keeps running. See [Unchanged WASM](#unchanged-wasm) for the exact rule and how to override it.
 
 ## Sync Phase
 
@@ -196,7 +196,7 @@ The `icp deploy` command is a composite command that executes multiple steps in 
 - Skip the canister creation
 - Settings and Canister Environment Variables are applied if they've changed.
 - If the WASM changed, canisters are stopped, the code is upgraded (preserving canister state), then canisters are restarted
-- If the WASM did not change, the canister is left running untouched — see [Unchanged WASM](#unchanged-wasm)
+- If the WASM did not change, nothing is installed and the canister is not stopped — see [Unchanged WASM](#unchanged-wasm)
 
 Unlike `icp canister create` (which prints "already exists" and exits), `icp deploy` silently skips creation for existing canisters and continues with the remaining steps.
 
@@ -228,7 +228,7 @@ moves on:
 ```
 Installing canisters:
   my-canister  Skipped (wasm unchanged)
-Already up to date, left running: my-canister. Deploy with `--mode upgrade` to reinstall and re-run post_upgrade.
+Already up to date: my-canister. Deploy with `--mode upgrade` to reinstall and re-run post_upgrade.
 ```
 
 This matters because an upgrade is not free. To install code, the Internet
@@ -248,11 +248,13 @@ A deploy skips the install only when all three of these hold:
    equals the hash the canister reports for the module it runs. The hash is the
    canister's own, so a module installed by some other tool counts too.
 3. **No install arguments accompany it.** A canister with `init_args` or
-   `upgrade_args` in its manifest, or deployed with `--args`, is always
-   upgraded: `upgrade_args` can change while the WASM stays the same, and an
-   upgrade is the only thing that delivers them. An explicit `init_args: "()"`
-   counts as no arguments — it encodes to the same empty Candid tuple an absent
-   argument does.
+   `upgrade_args` in its manifest, or deployed with `--args` or `--args-file`,
+   is always upgraded: `upgrade_args` can change while the WASM stays the same,
+   and an upgrade is the only thing that delivers them. Arguments given on the
+   command line always count, even `--args '()'`: passing them is a request to
+   upgrade. In the manifest, an explicit `init_args: "()"` counts as no
+   arguments — it encodes to the same empty Candid tuple an absent argument
+   does.
 
 Every other phase of the deploy runs as usual. Settings and canister
 environment variables are still applied, and sync steps still run, so a

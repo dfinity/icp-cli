@@ -342,8 +342,9 @@ pub async fn deploy(
                 )
                 .await?;
 
-            let plan =
+            let mut plan =
                 resolve_install_mode_and_status(calls.as_ref(), name, &cid, &params.mode).await?;
+            plan.args_named = params.args.is_some();
 
             let env = host.get_environment(environment_selection).await?;
             let (_canister_path, canister_info) = env
@@ -379,18 +380,31 @@ pub async fn deploy(
                 (None, None) => None,
             };
 
-            Ok::<_, DeployError>((name.clone(), cid, plan, args_bytes))
+            // Decided here rather than left to the install, so a canister that
+            // will not be upgraded is not put through the compatibility check
+            // either: that would cost a metadata read and show a check against
+            // the very module it already runs. A missing artifact is no skip;
+            // the install reports it.
+            let unchanged = match host.artifacts.lookup(name).await {
+                Ok(wasm) => plan.is_unchanged_upgrade(&wasm, args_bytes.as_deref()),
+                Err(_) => false,
+            };
+
+            Ok::<_, DeployError>((name.clone(), cid, plan, args_bytes, unchanged))
         }
     }))
     .await?;
 
-    if !params.yes {
+    let to_check: Vec<_> = canisters
+        .iter()
+        .filter(|(.., unchanged)| !unchanged)
+        .map(|(name, cid, plan, ..)| (&**name, *cid, plan.mode))
+        .collect();
+    if !params.yes && !to_check.is_empty() {
         let phase = reporter.task(Task::phase("Checking compatibility:"));
         let result = check_candid_compatibility_many(
             calls.clone(),
-            canisters
-                .iter()
-                .map(|(name, cid, plan, _)| (&**name, *cid, plan.mode)),
+            to_check,
             host.artifacts.clone(),
             &phase.reporter(),
         )
@@ -403,7 +417,9 @@ pub async fn deploy(
     let mut skipped: Vec<String> = Vec::new();
     let result = install_many(
         calls.clone(),
-        canisters,
+        canisters
+            .into_iter()
+            .map(|(name, cid, plan, args, _)| (name, cid, plan, args)),
         host.artifacts.clone(),
         &phase.reporter(),
         &mut skipped,
@@ -424,7 +440,7 @@ pub async fn deploy(
         notice(
             reporter,
             format!(
-                "Already up to date, left running: {}. \
+                "Already up to date: {}. \
                  Deploy with `--mode upgrade` to reinstall and re-run post_upgrade.",
                 skipped.iter().format(", ")
             ),

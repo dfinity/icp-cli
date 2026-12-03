@@ -28,9 +28,10 @@ pub(crate) struct InstallArgs {
     ///
     /// `auto` (the default) installs into an empty canister and upgrades one
     /// that already has code — except when the canister already runs this
-    /// exact wasm and takes no install arguments, in which case it is left
-    /// running and nothing is installed. Pass `upgrade` to install regardless
-    /// and re-run `post_upgrade`.
+    /// exact wasm and takes no install arguments, in which case nothing is
+    /// installed and the canister is not stopped. Arguments given with
+    /// `--args` or `--args-file` always count, even `()`. Pass `upgrade` to
+    /// install regardless and re-run `post_upgrade`.
     #[arg(long, short, default_value = "auto", value_parser = ["auto", "install", "reinstall", "upgrade"])]
     pub(crate) mode: String,
 
@@ -155,7 +156,7 @@ pub(crate) async fn exec(ctx: &Context, args: &InstallArgs) -> Result<(), anyhow
     }
 
     let canister_display = args.cmd_args.canister.to_string();
-    let plan = resolve_install_mode_and_status(
+    let mut plan = resolve_install_mode_and_status(
         calls.as_ref(),
         &canister_display,
         &canister_id,
@@ -163,8 +164,14 @@ pub(crate) async fn exec(ctx: &Context, args: &InstallArgs) -> Result<(), anyhow
     )
     .await?;
 
-    // Candid interface compatibility check for upgrades
-    if !args.yes && matches!(plan.mode, CanisterInstallMode::Upgrade(_)) {
+    plan.args_named = init_args_bytes.is_some();
+
+    // Candid interface compatibility check for upgrades. Not for one that will
+    // be skipped as unchanged: there is nothing new to check against.
+    if !args.yes
+        && matches!(plan.mode, CanisterInstallMode::Upgrade(_))
+        && !plan.is_unchanged_upgrade(&wasm, init_args_bytes.as_deref())
+    {
         match check_candid_compatibility(calls.as_ref(), &canister_id, &wasm).await {
             CandidCompatibility::Compatible | CandidCompatibility::Skipped(_) => {}
             CandidCompatibility::Incompatible(details) => {
@@ -210,7 +217,7 @@ pub(crate) async fn exec(ctx: &Context, args: &InstallArgs) -> Result<(), anyhow
         InstallOutcome::SkippedUnchanged => {
             info!(
                 "Canister {canister_display} already runs this wasm and takes no install \
-                 arguments; left running without an upgrade. Pass `--mode upgrade` to \
+                 arguments; nothing was installed. Pass `--mode upgrade` to \
                  reinstall it and re-run post_upgrade."
             );
         }

@@ -400,19 +400,26 @@ pub async fn deploy(
 
     // Install
     let phase = reporter.task(Task::phase("Installing canisters:"));
+    let mut skipped: Vec<String> = Vec::new();
     let result = install_many(
         calls.clone(),
         canisters,
         host.artifacts.clone(),
         &phase.reporter(),
+        &mut skipped,
     )
     .await;
-    let skipped = finish(&phase, result)?;
+    let outcome = finish(&phase, result);
 
     // Say so on the run's own output channel as well as on the skipped tasks:
     // under a pipe or in CI the live view is hidden, and a canister this deploy
     // deliberately did not touch is not something to learn about only from a
     // progress bar nobody saw.
+    //
+    // Emitted before the install result is propagated: another canister failing
+    // to install does not make this one any less untouched, and a run that ends
+    // in an error is exactly when it matters that nothing silently went
+    // unmentioned.
     if !skipped.is_empty() {
         notice(
             reporter,
@@ -423,6 +430,8 @@ pub async fn deploy(
             ),
         );
     }
+
+    outcome?;
 
     sync(host, params, calls, reporter).await?;
 

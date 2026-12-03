@@ -416,16 +416,20 @@ async fn stop_and_start_if_upgrade(
 
 /// Installs code to multiple canisters concurrently.
 ///
-/// Returns the names of the canisters left alone because they already ran the
-/// module being installed — see [`is_unchanged_upgrade`]. Each one is also
-/// reported as a skipped task, but a caller that wants to say so in a single
-/// line gets the list back.
+/// The name of every canister left alone because it already ran the module
+/// being installed — see [`is_unchanged_upgrade`] — is appended to `skipped`.
+/// Each one is also reported as a skipped task, but a caller that wants to say
+/// so in a single line gets the list back. It is an out-parameter rather than a
+/// return value because one canister failing to install says nothing about
+/// another that was left untouched: the caller still has a full list to report
+/// when this returns an error.
 pub async fn install_many(
     calls: Arc<dyn CanisterCalls>,
     canisters: impl IntoIterator<Item = (String, Principal, InstallPlan, Option<Vec<u8>>)>,
     artifacts: Arc<dyn crate::store_artifact::Access>,
     reporter: &Reporter,
-) -> Result<Vec<String>, InstallManyError> {
+    skipped: &mut Vec<String>,
+) -> Result<(), InstallManyError> {
     let mut futs = FuturesOrdered::new();
 
     for (name, cid, plan, init_args) in canisters {
@@ -473,7 +477,6 @@ pub async fn install_many(
     // Collect the failed canister names; the renderer owns displaying each
     // failure.
     let mut failed: Vec<String> = Vec::new();
-    let mut skipped: Vec<String> = Vec::new();
     while let Some(res) = futs.next().await {
         match res {
             Ok(Some(name)) => skipped.push(name),
@@ -486,7 +489,7 @@ pub async fn install_many(
         return InstallManySnafu { names: failed }.fail();
     }
 
-    Ok(skipped)
+    Ok(())
 }
 
 #[cfg(test)]

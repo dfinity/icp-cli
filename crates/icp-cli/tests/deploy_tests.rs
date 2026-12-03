@@ -689,6 +689,62 @@ async fn deploy_installs_when_the_wasm_changes() {
         .stdout(eq("(\"after\")").trim());
 }
 
+/// A canister left alone is reported even when a different canister's install
+/// fails. The whole point of the notice is the run where nobody saw the task
+/// widgets, and a failing deploy is not a reason to leave the untouched
+/// canister unaccounted for.
+#[tokio::test]
+async fn deploy_reports_an_unchanged_canister_when_another_install_fails() {
+    let ctx = TestContext::new();
+
+    let project_dir = ctx.create_project_dir("icp");
+    let wasm = ctx.make_asset("example_icp_mo.wasm");
+
+    // `broken` builds bytes that are not a wasm module, so its install fails
+    // every time while `good` installs, and then stays unchanged.
+    let pm = formatdoc! {r#"
+        canisters:
+          - name: good
+            build:
+              steps:
+                - type: script
+                  command: cp '{wasm}' "$ICP_WASM_OUTPUT_PATH"
+          - name: broken
+            build:
+              steps:
+                - type: script
+                  command: printf 'not a wasm module' > "$ICP_WASM_OUTPUT_PATH"
+
+        {NETWORK_RANDOM_PORT}
+        {ENVIRONMENT_RANDOM_PORT}
+    "#};
+
+    write_string(&project_dir.join("icp.yaml"), &pm).expect("failed to write project manifest");
+
+    let _g = ctx.start_network_in(&project_dir, "random-network").await;
+    ctx.ping_until_healthy(&project_dir, "random-network");
+
+    clients::icp(&ctx, &project_dir, Some("random-environment".to_string()))
+        .mint_cycles(10 * TRILLION);
+
+    // First deploy: `good` installs, `broken` fails. `--yes` skips the candid
+    // compatibility check, which has no interface to read from the bad module.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["deploy", "--yes", "--environment", "random-environment"])
+        .assert()
+        .failure();
+
+    // Second deploy: `good` is now unchanged and is skipped, `broken` fails
+    // again. The deploy still fails, and still says what it left alone.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["deploy", "--yes", "--environment", "random-environment"])
+        .assert()
+        .failure()
+        .stderr(contains("Already up to date, left running: good"));
+}
+
 /// Verifies that `deploy --subnet <id>` routes the canister to the requested subnet.
 ///
 /// The network is configured with multiple application subnets so the placement is an actual

@@ -255,7 +255,7 @@ Every other phase of the deploy runs as usual. Settings and canister
 environment variables are still applied, and sync steps still run, so a
 frontend's assets are uploaded whether or not its WASM changed.
 
-### Manifest install arguments do not affect the decision
+#### Manifest install arguments do not affect the decision
 
 `init_args` and `upgrade_args` in your manifest say *what to pass*, never
 *whether to install*. A canister that declares them is skipped like any other
@@ -272,7 +272,9 @@ The consequence is that **changing only `upgrade_args` needs `--mode upgrade`**.
 Editing that field changes nothing the deploy can detect, so nothing happens
 until you ask for the upgrade.
 
-**Forcing an upgrade.** Pass `--mode upgrade` to install the WASM regardless:
+#### Forcing an upgrade
+
+Pass `--mode upgrade` to install the WASM regardless:
 
 ```bash
 icp deploy --mode upgrade

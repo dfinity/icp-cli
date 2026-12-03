@@ -22,7 +22,8 @@ pub mod access;
 
 /// Whether `version` names a network launcher release, such as
 /// `v16.1.0-2026-11-20-03-19`: a `v`, a digit, then only ASCII letters,
-/// digits, `.`, `_` and `-`.
+/// digits, `.`, `_` and `-`, at most 128 characters in all (Docker's limit
+/// for a tag).
 ///
 /// A version becomes a directory under the launcher cache and a Docker image
 /// tag, so it must be one path component that cannot climb out of the cache:
@@ -31,7 +32,8 @@ pub fn is_launcher_version(version: &str) -> bool {
     let Some(rest) = version.strip_prefix('v') else {
         return false;
     };
-    rest.starts_with(|c: char| c.is_ascii_digit())
+    version.len() <= 128
+        && rest.starts_with(|c: char| c.is_ascii_digit())
         && rest
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))

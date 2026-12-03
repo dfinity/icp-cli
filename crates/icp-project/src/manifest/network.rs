@@ -255,7 +255,7 @@ impl JsonSchema for LauncherVersion {
         schemars::json_schema!({
             "type": "string",
             "description": "A network launcher release, such as v16.1.0-2026-11-20-03-19. The leading v is optional.",
-            "pattern": "^v?[0-9][0-9A-Za-z._-]*$"
+            "pattern": "^v?[0-9][0-9A-Za-z._-]{0,126}$"
         })
     }
 }

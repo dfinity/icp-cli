@@ -39,12 +39,15 @@ pub fn get_cached_launcher_version(
         let Some(version) = get_tag(paths, LAUNCHER_NAME, "latest").context(LoadTagSnafu)? else {
             return Ok(None);
         };
+        // A bad tag is a cache miss: downloading `latest` again rewrites it.
+        if !is_launcher_version(&version) {
+            return Ok(None);
+        }
         version.to_owned()
     } else {
         version.to_owned()
     };
-    // Whether named by the caller or read back from the `latest` tag, the
-    // version becomes a directory under the cache whose binary is then run.
+    // The version becomes a directory under the cache whose binary is then run.
     ensure!(
         is_launcher_version(&declared_version),
         InvalidCachedVersionSnafu {
@@ -311,13 +314,13 @@ mod tests {
         cache
             .with_write(async |paths| {
                 // A real cached version, so that `..` after it resolves.
-                std::fs::create_dir_all(paths.launcher_version("v16.1.0")).unwrap();
+                icp_project::fs::create_dir_all(&paths.launcher_version("v16.1.0")).unwrap();
             })
             .await
             .unwrap();
 
         let traversal = "v16.1.0/../../../payload";
-        std::fs::create_dir_all(dir.path().join("payload")).unwrap();
+        icp_project::fs::create_dir_all(&dir.path().join("payload")).unwrap();
         let result = cache
             .with_read(async |paths| get_cached_launcher_version(paths, traversal))
             .await

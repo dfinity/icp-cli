@@ -228,7 +228,7 @@ moves on:
 ```
 Installing canisters:
   my-canister  Skipped (wasm unchanged)
-Already up to date: my-canister. Deploy with `--mode upgrade` to reinstall and re-run post_upgrade.
+Already up to date: my-canister. Deploy with `--mode upgrade` to reinstall and re-run post_upgrade with the configured arguments.
 ```
 
 This matters because an upgrade is not free. To install code, the Internet
@@ -247,18 +247,30 @@ A deploy skips the install only when all three of these hold:
 2. **The module hashes match** — the SHA-256 of the WASM about to be installed
    equals the hash the canister reports for the module it runs. The hash is the
    canister's own, so a module installed by some other tool counts too.
-3. **No install arguments accompany it.** A canister with `init_args` or
-   `upgrade_args` in its manifest, or deployed with `--args` or `--args-file`,
-   is always upgraded: `upgrade_args` can change while the WASM stays the same,
-   and an upgrade is the only thing that delivers them. Arguments given on the
-   command line always count, even `--args '()'`: passing them is a request to
-   upgrade. In the manifest, an explicit `init_args: "()"` counts as no
-   arguments — it encodes to the same empty Candid tuple an absent argument
-   does.
+3. **No arguments were given on the command line.** `--args` and `--args-file`
+   imply `--mode upgrade`, even `--args '()'`: arguments you just typed are
+   always delivered rather than silently dropped.
 
 Every other phase of the deploy runs as usual. Settings and canister
 environment variables are still applied, and sync steps still run, so a
 frontend's assets are uploaded whether or not its WASM changed.
+
+### Manifest install arguments do not affect the decision
+
+`init_args` and `upgrade_args` in your manifest say *what to pass*, never
+*whether to install*. A canister that declares them is skipped like any other
+when its WASM has not changed.
+
+This is deliberate. icp-cli cannot know which arguments the running canister
+actually received: the deploy that installed it may have run on another
+machine, from another branch, or against a manifest that has since been edited.
+The manifest is therefore no evidence that an upgrade would change anything,
+and treating it as evidence would mean upgrading on every deploy for any
+canister that declares an argument.
+
+The consequence is that **changing only `upgrade_args` needs `--mode upgrade`**.
+Editing that field changes nothing the deploy can detect, so nothing happens
+until you ask for the upgrade.
 
 **Forcing an upgrade.** Pass `--mode upgrade` to install the WASM regardless:
 
@@ -266,9 +278,17 @@ frontend's assets are uploaded whether or not its WASM changed.
 icp deploy --mode upgrade
 ```
 
-Use this when you want `post_upgrade` to run again — for example when the
-canister reads its [canister environment variables](canister-discovery.md) or
-other settings at upgrade time and caches them, and you have changed one.
+The upgrade uses the manifest's `upgrade_args`, falling back to its `init_args`.
+Use it when you have changed `upgrade_args`, or when you want `post_upgrade` to
+run again for any other reason — for example when the canister reads its
+[canister environment variables](canister-discovery.md) or other settings at
+upgrade time and caches them, and you have changed one.
+
+Passing arguments directly has the same effect, for the one deploy:
+
+```bash
+icp deploy --args '(opt 42 : opt nat8)'
+```
 
 ### Equivalent Individual Commands
 

@@ -466,12 +466,16 @@ async fn deploy_upgrade_uses_upgrade_args() {
         .success()
         .stdout(eq("(\"1\")").trim());
 
-    // Second deploy upgrades, so the upgrade args are used.
+    // Second deploy upgrades, so the upgrade args are used. The wasm is
+    // identical, so auto mode would leave the canister alone; `--mode upgrade`
+    // is what asks for the upgrade, and with it the upgrade arguments.
     ctx.icp()
         .current_dir(&project_dir)
         .args([
             "deploy",
             "my-canister",
+            "--mode",
+            "upgrade",
             "--environment",
             "random-environment",
         ])
@@ -552,18 +556,32 @@ async fn deploy_upgrade_without_upgrade_args_reuses_init_args() {
     clients::icp(&ctx, &project_dir, Some("random-environment".to_string()))
         .mint_cycles(10 * TRILLION);
 
-    for _ in 0..2 {
-        ctx.icp()
-            .current_dir(&project_dir)
-            .args([
-                "deploy",
-                "my-canister",
-                "--environment",
-                "random-environment",
-            ])
-            .assert()
-            .success();
-    }
+    // Install, then upgrade. The wasm is identical across the two, so auto
+    // mode would leave the canister alone the second time; `--mode upgrade` is
+    // what asks for the upgrade, and with it the upgrade arguments.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "deploy",
+            "my-canister",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .success();
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "deploy",
+            "my-canister",
+            "--mode",
+            "upgrade",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .success();
 
     ctx.icp()
         .current_dir(&project_dir)
@@ -619,18 +637,32 @@ async fn deploy_upgrade_with_environment_upgrade_args_override() {
     clients::icp(&ctx, &project_dir, Some("random-environment".to_string()))
         .mint_cycles(10 * TRILLION);
 
-    for _ in 0..2 {
-        ctx.icp()
-            .current_dir(&project_dir)
-            .args([
-                "deploy",
-                "my-canister",
-                "--environment",
-                "random-environment",
-            ])
-            .assert()
-            .success();
-    }
+    // Install, then upgrade. The wasm is identical across the two, so auto
+    // mode would leave the canister alone the second time; `--mode upgrade` is
+    // what asks for the upgrade, and with it the upgrade arguments.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "deploy",
+            "my-canister",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .success();
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "deploy",
+            "my-canister",
+            "--mode",
+            "upgrade",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .success();
 
     // The environment override, not the canister's own `upgrade_args`.
     ctx.icp()

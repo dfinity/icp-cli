@@ -28,10 +28,10 @@ pub(crate) struct InstallArgs {
     ///
     /// `auto` (the default) installs into an empty canister and upgrades one
     /// that already has code — except when the canister already runs this
-    /// exact wasm and takes no install arguments, in which case nothing is
-    /// installed and the canister is not stopped. Arguments given with
-    /// `--args` or `--args-file` always count, even `()`. Pass `upgrade` to
-    /// install regardless and re-run `post_upgrade`.
+    /// exact wasm, in which case nothing is installed and the canister is not
+    /// stopped. Arguments given with `--args` or `--args-file` imply
+    /// `upgrade`, even `()`. Pass `upgrade` to install regardless and re-run
+    /// `post_upgrade`.
     #[arg(long, short, default_value = "auto", value_parser = ["auto", "install", "reinstall", "upgrade"])]
     pub(crate) mode: String,
 
@@ -170,7 +170,7 @@ pub(crate) async fn exec(ctx: &Context, args: &InstallArgs) -> Result<(), anyhow
     // be skipped as unchanged: there is nothing new to check against.
     if !args.yes
         && matches!(plan.mode, CanisterInstallMode::Upgrade(_))
-        && !plan.is_unchanged_upgrade(&wasm, init_args_bytes.as_deref())
+        && !plan.is_unchanged_upgrade(&wasm)
     {
         match check_candid_compatibility(calls.as_ref(), &canister_id, &wasm).await {
             CandidCompatibility::Compatible | CandidCompatibility::Skipped(_) => {}
@@ -216,9 +216,9 @@ pub(crate) async fn exec(ctx: &Context, args: &InstallArgs) -> Result<(), anyhow
         }
         InstallOutcome::SkippedUnchanged => {
             info!(
-                "Canister {canister_display} already runs this wasm and takes no install \
-                 arguments; nothing was installed. Pass `--mode upgrade` to \
-                 reinstall it and re-run post_upgrade."
+                "Canister {canister_display} already runs this wasm; nothing was \
+                 installed. Pass `--mode upgrade` to reinstall it and re-run \
+                 post_upgrade."
             );
         }
     }

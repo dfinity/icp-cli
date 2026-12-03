@@ -583,12 +583,103 @@ async fn deploy_with_empty_args_upgrades_an_unchanged_canister() {
         .stderr(contains("Already up to date").not());
 }
 
-/// A canister carrying install args is never skipped: `upgrade_args` can change
-/// while the wasm stays the same, and an upgrade is the only thing that
-/// delivers them.
+/// Manifest arguments do not force an install. What a running canister was
+/// actually given is unknowable from here — the deploy that installed it may
+/// have run on another machine — so `init_args` and `upgrade_args` say what to
+/// pass, never whether to pass it.
 #[cfg(unix)] // moc
 #[tokio::test]
-async fn deploy_twice_installs_an_unchanged_canister_that_takes_args() {
+async fn deploy_twice_skips_an_unchanged_canister_that_takes_manifest_args() {
+    let ctx = TestContext::new();
+
+    let project_dir = ctx.create_project_dir("icp");
+    ctx.copy_asset_dir("echo_install_arg_canister", &project_dir);
+
+    let pm = formatdoc! {r#"
+        canisters:
+          - name: my-canister
+            recipe:
+              type: "@dfinity/motoko@v4.0.0"
+              configuration:
+                main: main.mo
+                args: ""
+            init_args: "(opt 1 : opt nat8)"
+            upgrade_args: "(opt 77 : opt nat8)"
+
+        {NETWORK_RANDOM_PORT}
+        {ENVIRONMENT_RANDOM_PORT}
+    "#};
+
+    write_string(&project_dir.join("icp.yaml"), &pm).expect("failed to write project manifest");
+
+    let _g = ctx.start_network_in(&project_dir, "random-network").await;
+    ctx.ping_until_healthy(&project_dir, "random-network");
+
+    clients::icp(&ctx, &project_dir, Some("random-environment".to_string()))
+        .mint_cycles(10 * TRILLION);
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "deploy",
+            "my-canister",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .success();
+
+    // Declaring `upgrade_args` no longer keeps the upgrade alive: the wasm is
+    // the same, so the canister is left running and 77 is never delivered.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "deploy",
+            "my-canister",
+            "--yes",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .success()
+        .stderr(contains("Already up to date: my-canister"));
+
+    // `--mode upgrade` is the way to ask for them, and does deliver them.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "deploy",
+            "my-canister",
+            "--yes",
+            "--mode",
+            "upgrade",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .success();
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "canister",
+            "call",
+            "--environment",
+            "random-environment",
+            "my-canister",
+            "get",
+            "()",
+        ])
+        .assert()
+        .success()
+        .stdout(eq("(\"77\")").trim());
+}
+
+/// Arguments typed on the command line imply `--mode upgrade`: an unchanged
+/// wasm is installed anyway rather than silently dropping them.
+#[cfg(unix)] // moc
+#[tokio::test]
+async fn deploy_with_args_installs_an_unchanged_canister() {
     let ctx = TestContext::new();
 
     let project_dir = ctx.create_project_dir("icp");
@@ -616,6 +707,7 @@ async fn deploy_twice_installs_an_unchanged_canister_that_takes_args() {
     clients::icp(&ctx, &project_dir, Some("random-environment".to_string()))
         .mint_cycles(10 * TRILLION);
 
+    // Installs with the manifest's 1.
     ctx.icp()
         .current_dir(&project_dir)
         .args([
@@ -627,13 +719,15 @@ async fn deploy_twice_installs_an_unchanged_canister_that_takes_args() {
         .assert()
         .success();
 
-    // The module is unchanged, but the args keep the upgrade.
+    // The wasm has not changed, but 2 was typed here and must not be dropped.
     ctx.icp()
         .current_dir(&project_dir)
         .args([
             "deploy",
             "my-canister",
             "--yes",
+            "--args",
+            "(opt 2 : opt nat8)",
             "--environment",
             "random-environment",
         ])
@@ -641,8 +735,8 @@ async fn deploy_twice_installs_an_unchanged_canister_that_takes_args() {
         .success()
         .stderr(contains("Already up to date").not());
 
-    // `lastArg` is transient, so it holds a value only because the upgrade ran
-    // and handed the args back to the class body.
+    // `lastArg` is transient, so a 2 here means the upgrade ran and handed the
+    // typed args back to the class body. A skip would have left 1.
     ctx.icp()
         .current_dir(&project_dir)
         .args([
@@ -656,7 +750,7 @@ async fn deploy_twice_installs_an_unchanged_canister_that_takes_args() {
         ])
         .assert()
         .success()
-        .stdout(eq("(\"1\")").trim());
+        .stdout(eq("(\"2\")").trim());
 }
 
 /// The ordinary case still upgrades: a wasm that actually changed is installed.

@@ -99,7 +99,9 @@ pub struct InstallPlan {
     /// Whether the install arguments were named on the command line (`--args`
     /// or `--args-file`) rather than taken from the manifest. Like a named
     /// mode, they are an instruction: an install carrying them is never
-    /// skipped, even when they are an empty `()`.
+    /// skipped, even when they are an empty `()`, so they imply `--mode
+    /// upgrade`. Arguments from the manifest carry no such weight — see
+    /// [`Self::is_unchanged_upgrade`].
     pub args_named: bool,
 }
 
@@ -166,34 +168,28 @@ impl InstallPlan {
     /// no-op or was asked for anyway:
     ///
     /// - **the mode was inferred.** `--mode upgrade` is an instruction, not a
-    ///   guess, and it is also how a caller forces `post_upgrade` to run again.
+    ///   guess, and it is also how a caller forces `post_upgrade` to run again
+    ///   — which is what someone who changed only `upgrade_args` wants.
     /// - **the module hashes match.** Compared against the hash the canister
     ///   reports, so a module installed by anything else counts too.
-    /// - **no install arguments came with it.** `upgrade_args` can change while
-    ///   the wasm stays the same, and an upgrade is the only thing that delivers
-    ///   them. From the manifest, `None` and an explicit `()` both count as none:
-    ///   they encode to the same empty Candid tuple and carry nothing for
-    ///   `post_upgrade` to act on. Arguments named on the command line always
-    ///   count, `()` included — see [`Self::args_named`].
+    /// - **no arguments were named on the command line.** See
+    ///   [`Self::args_named`].
+    ///
+    /// A manifest's `init_args` and `upgrade_args` are deliberately not
+    /// consulted. They say *what to pass*, never *whether to install*: which
+    /// arguments a running canister actually received is not knowable from
+    /// here, because the deploy that installed it may have run on another
+    /// machine, from another branch, or against a manifest since edited. A
+    /// manifest declaring them is no evidence that an upgrade would change
+    /// anything, so only arguments named on this invocation count.
     ///
     /// Callers check this before anything an install that will not happen should
     /// not cost, such as the Candid compatibility check.
-    pub fn is_unchanged_upgrade(&self, wasm: &[u8], init_args: Option<&[u8]>) -> bool {
+    pub fn is_unchanged_upgrade(&self, wasm: &[u8]) -> bool {
         self.mode_inferred
             && !self.args_named
             && matches!(self.mode, CanisterInstallMode::Upgrade(_))
-            && args_are_empty(init_args)
             && self.module_hash.as_deref() == Some(Sha256::digest(wasm).as_slice())
-    }
-}
-
-/// Whether these install args carry nothing. An absent argument and an
-/// explicit `()` are the same bytes on the wire — the empty Candid tuple —
-/// and `do_install_operation` sends the latter for the former either way.
-fn args_are_empty(init_args: Option<&[u8]>) -> bool {
-    match init_args {
-        None => true,
-        Some(bytes) => bytes == Encode!().unwrap().as_slice(),
     }
 }
 
@@ -221,11 +217,8 @@ pub async fn install_canister(
 ) -> Result<InstallOutcome, InstallOperationError> {
     // Checked before anything else: a skip must not cost the metadata call
     // `is_eop_canister` makes just below, and must not stop the canister.
-    if plan.is_unchanged_upgrade(wasm, init_args) {
-        debug!(
-            "Canister {canister_name} already runs this module and takes no install \
-             arguments; leaving it alone"
-        );
+    if plan.is_unchanged_upgrade(wasm) {
+        debug!("Canister {canister_name} already runs this module; leaving it alone");
         return Ok(InstallOutcome::SkippedUnchanged);
     }
 
@@ -534,12 +527,12 @@ mod tests {
 
     #[test]
     fn skips_an_inferred_upgrade_that_would_reinstall_the_same_module() {
-        assert!(inferred_upgrade_of(WASM).is_unchanged_upgrade(WASM, None));
+        assert!(inferred_upgrade_of(WASM).is_unchanged_upgrade(WASM));
     }
 
     #[test]
     fn installs_when_the_module_differs() {
-        assert!(!inferred_upgrade_of(OTHER_WASM).is_unchanged_upgrade(WASM, None));
+        assert!(!inferred_upgrade_of(OTHER_WASM).is_unchanged_upgrade(WASM));
     }
 
     /// `--mode upgrade` is an instruction, and the way to force a
@@ -550,7 +543,7 @@ mod tests {
             mode_inferred: false,
             ..inferred_upgrade_of(WASM)
         };
-        assert!(!plan.is_unchanged_upgrade(WASM, None));
+        assert!(!plan.is_unchanged_upgrade(WASM));
     }
 
     /// Nothing but an upgrade can be a no-op: a reinstall is asked for
@@ -561,7 +554,7 @@ mod tests {
             mode: CanisterInstallMode::Reinstall,
             ..inferred_upgrade_of(WASM)
         };
-        assert!(!plan.is_unchanged_upgrade(WASM, None));
+        assert!(!plan.is_unchanged_upgrade(WASM));
     }
 
     /// An empty canister reports no module hash, so there is nothing to match
@@ -573,37 +566,17 @@ mod tests {
             module_hash: None,
             ..inferred_upgrade_of(WASM)
         };
-        assert!(!plan.is_unchanged_upgrade(WASM, None));
-    }
-
-    /// An upgrade is the only thing that delivers `upgrade_args`, so one that
-    /// carries them is never a no-op even when the module is identical.
-    #[test]
-    fn installs_when_install_args_accompany_the_module() {
-        let args = Encode!(&42u8).unwrap();
-        assert!(!inferred_upgrade_of(WASM).is_unchanged_upgrade(WASM, Some(&args)));
-    }
-
-    /// `init_args: "()"` is boilerplate in plenty of manifests and encodes to
-    /// the same bytes an absent argument does. Neither carries anything for
-    /// `post_upgrade` to act on, so neither blocks the skip.
-    #[test]
-    fn treats_an_explicit_empty_tuple_as_no_args() {
-        let empty = Encode!().unwrap();
-        assert!(args_are_empty(None));
-        assert!(args_are_empty(Some(&empty)));
-        assert!(inferred_upgrade_of(WASM).is_unchanged_upgrade(WASM, Some(&empty)));
+        assert!(!plan.is_unchanged_upgrade(WASM));
     }
 
     /// Arguments named on the command line are an instruction, like a named
     /// mode: even an empty `()` there means the user wants the upgrade.
     #[test]
     fn installs_when_args_were_named_on_the_command_line() {
-        let empty = Encode!().unwrap();
         let plan = InstallPlan {
             args_named: true,
             ..inferred_upgrade_of(WASM)
         };
-        assert!(!plan.is_unchanged_upgrade(WASM, Some(&empty)));
+        assert!(!plan.is_unchanged_upgrade(WASM));
     }
 }

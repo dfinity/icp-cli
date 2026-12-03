@@ -386,7 +386,7 @@ pub async fn deploy(
             // the very module it already runs. A missing artifact is no skip;
             // the install reports it.
             let unchanged = match host.artifacts.lookup(name).await {
-                Ok(wasm) => plan.is_unchanged_upgrade(&wasm, args_bytes.as_deref()),
+                Ok(wasm) => plan.is_unchanged_upgrade(&wasm),
                 Err(_) => false,
             };
 
@@ -441,7 +441,8 @@ pub async fn deploy(
             reporter,
             format!(
                 "Already up to date: {}. \
-                 Deploy with `--mode upgrade` to reinstall and re-run post_upgrade.",
+                 Deploy with `--mode upgrade` to reinstall and re-run post_upgrade \
+                 with the configured arguments.",
                 skipped.iter().format(", ")
             ),
         );

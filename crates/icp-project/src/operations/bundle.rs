@@ -34,6 +34,10 @@ use crate::canister::sync::declared::{covering_dirs, distinct_paths};
 use crate::operations::task::Reporter;
 
 use crate::operations::build::{BuildManyError, build_many};
+use crate::operations::customize::{
+    CUSTOMIZE_FILE, CustomizeManifest, UnknownCanisterError, validate_canister_refs,
+    warn_unread_member_customize_files,
+};
 
 #[derive(Debug, Snafu)]
 pub enum BundleError {
@@ -212,6 +216,21 @@ pub enum BundleError {
         path: PathBuf,
         source: crate::files::FsError,
     },
+
+    #[snafu(display("failed to read '{path}'"))]
+    ReadCustomize {
+        path: PathBuf,
+        source: crate::files::FsError,
+    },
+
+    #[snafu(display("failed to parse '{path}'"))]
+    ParseCustomize {
+        path: PathBuf,
+        source: serde_yaml::Error,
+    },
+
+    #[snafu(transparent)]
+    CustomizeCanister { source: UnknownCanisterError },
 
     #[snafu(display("failed to parse app manifest '{path}'"))]
     ParseAppManifest {
@@ -566,11 +585,45 @@ pub async fn create_bundle(
 
     let app_manifest = prepare_app_manifest(files, project_dir, &canonical_project_dir).await?;
 
+    // A workspace declares its customizations once, in the root project's file,
+    // whose options address a member's canister by store key. Both the file and
+    // the store keys land in the archive unchanged — an instance sits at its
+    // workspace-relative directory — so the bundle's prompts resolve after
+    // extraction exactly as they do here. Check them now rather than leaving a
+    // typo to surface on whoever deploys the bundle.
+    let customize_path = project_dir.join(CUSTOMIZE_FILE);
+    let customize_bytes = match files.exists(&customize_path).await {
+        false => None,
+        true => Some(
+            files
+                .read(&customize_path)
+                .await
+                .context(ReadCustomizeSnafu {
+                    path: &customize_path,
+                })?,
+        ),
+    };
+    let canister_names: Vec<&str> = canisters
+        .iter()
+        .map(|(_, canister)| canister.name.as_str())
+        .collect();
+    // Independent of whether the root declares customizations of its own: a
+    // vendored member's file is left out of the archive either way.
+    warn_unread_member_customize_files(files, project_dir, &canister_names).await;
+    if let Some(bytes) = &customize_bytes {
+        let manifest: CustomizeManifest =
+            serde_yaml::from_slice(bytes).context(ParseCustomizeSnafu {
+                path: &customize_path,
+            })?;
+        validate_canister_refs(&manifest, &canister_names, &customize_path)?;
+    }
+
     write_archive(
         files,
         output,
         &canonical_project_dir,
         &manifests,
+        customize_bytes.as_deref(),
         &bundle_artifacts,
         &args_files,
         app_manifest.as_ref(),
@@ -1634,6 +1687,7 @@ async fn write_archive(
     output: &Path,
     canonical_project_dir: &Path,
     manifests: &[InstanceManifest],
+    customize_bytes: Option<&[u8]>,
     artifacts: &BundleArtifacts,
     args_files: &[ArgsFile],
     app_manifest: Option<&AppManifest>,
@@ -1644,6 +1698,7 @@ async fn write_archive(
         .chain(app_manifest.iter().flat_map(|app| {
             std::iter::once(APP_MANIFEST).chain(app.images.iter().map(|i| i.archive_path.as_str()))
         }))
+        .chain(customize_bytes.map(|_| CUSTOMIZE_FILE))
         .chain(artifacts.wasms.keys().map(String::as_str))
         .chain(args_files.iter().map(|f| f.archive_path.as_str()))
         .chain(artifacts.plugin_wasms.keys().map(String::as_str))
@@ -1684,6 +1739,10 @@ async fn write_archive(
             })?;
             archive.bytes(&shot.archive_path, &data)?;
         }
+    }
+
+    if let Some(customize_bytes) = customize_bytes {
+        archive.bytes(CUSTOMIZE_FILE, customize_bytes)?;
     }
 
     for (archive_path, bytes) in &artifacts.wasms {

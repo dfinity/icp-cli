@@ -7,6 +7,7 @@ pub mod build;
 pub mod bundle;
 pub mod candid_compat;
 pub mod create;
+pub mod customize;
 pub mod deploy;
 pub mod install;
 pub mod proxy_management;

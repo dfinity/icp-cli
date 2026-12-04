@@ -174,11 +174,11 @@ pub(crate) use icp_app::operations::token::FlexibleAccountId;
 /// Grouped flags for specifying canister install arguments, shared by `canister install`, and `deploy`.
 #[derive(Args, Clone, Debug, Default)]
 pub(crate) struct ArgsOpt {
-    /// Inline arguments, interpreted per `--args-format` (Candid by default).
+    /// Inline arguments, interpreted per `--args-format` (Candid by default). Implies `--mode upgrade`, even `()`.
     #[arg(long, conflicts_with = "args_file")]
     pub(crate) args: Option<String>,
 
-    /// Path to a file containing arguments.
+    /// Path to a file containing arguments. Implies `--mode upgrade`.
     #[arg(long, conflicts_with = "args", value_hint = ValueHint::FilePath)]
     pub(crate) args_file: Option<PathBuf>,
 

@@ -339,6 +339,11 @@ pub enum ParseFieldPathError {
          try \".{path_str}\" (shorthand for arg 0) or \"<n>.{path_str}\""
     ))]
     InvalidIndex { path_str: String },
+    /// `0.` or `.a..b`: a `.` with no field name after it. Caught here rather
+    /// than left to substitution, which would report it as a record having no
+    /// field named "".
+    #[snafu(display("field path {path_str:?} has a '.' with no field name after it"))]
+    EmptySegment { path_str: String },
 }
 
 #[derive(Debug, Snafu)]
@@ -510,26 +515,34 @@ fn parse_field_path(s: &str) -> Result<FieldPath, ParseFieldPathError> {
     if s.is_empty() {
         return Err(ParseFieldPathError::Empty);
     }
-    if let Some(rest) = s.strip_prefix('.') {
-        let fields = if rest.is_empty() {
-            vec![]
-        } else {
-            rest.split('.').map(str::to_string).collect()
-        };
-        return Ok(FieldPath {
-            arg_index: 0,
-            fields,
-            text: s.to_string(),
-        });
-    }
-    let mut iter = s.split('.');
-    let first = iter.next().expect("split always yields at least one part");
-    let arg_index = first
-        .parse::<usize>()
-        .map_err(|_| ParseFieldPathError::InvalidIndex {
+    let index = |text: &str| {
+        text.parse::<usize>()
+            .map_err(|_| ParseFieldPathError::InvalidIndex {
+                path_str: s.to_string(),
+            })
+    };
+    // Every `.` introduces a field name, so what follows the last one is a
+    // name too — an empty one where the path ends in `.`, which the check
+    // below rejects rather than leaving substitution to report a record as
+    // having no field named "".
+    let split = |rest: &str| -> Vec<String> { rest.split('.').map(str::to_string).collect() };
+
+    // `.supply` is shorthand for `0.supply`, and a bare `.` for the whole of
+    // arg 0 — the one spelling with no field names after the dot at all.
+    let (arg_index, fields) = match s.strip_prefix('.') {
+        Some("") => (0, Vec::new()),
+        Some(rest) => (0, split(rest)),
+        None => match s.split_once('.') {
+            None => (index(s)?, Vec::new()),
+            Some((first, rest)) => (index(first)?, split(rest)),
+        },
+    };
+    if fields.iter().any(String::is_empty) {
+        return EmptySegmentSnafu {
             path_str: s.to_string(),
-        })?;
-    let fields = iter.map(str::to_string).collect();
+        }
+        .fail();
+    }
     Ok(FieldPath {
         arg_index,
         fields,
@@ -1145,6 +1158,24 @@ mod tests {
         assert!(matches!(
             parse_field_path("foo.bar"),
             Err(ParseFieldPathError::InvalidIndex { .. })
+        ));
+    }
+
+    #[test]
+    fn parse_field_path_trailing_dot_err() {
+        // `0.` names a field with no name. Rejected here rather than left to
+        // substitution, which would report it as a missing field called "".
+        assert!(matches!(
+            parse_field_path("0."),
+            Err(ParseFieldPathError::EmptySegment { .. })
+        ));
+    }
+
+    #[test]
+    fn parse_field_path_doubled_dot_err() {
+        assert!(matches!(
+            parse_field_path(".a..b"),
+            Err(ParseFieldPathError::EmptySegment { .. })
         ));
     }
 

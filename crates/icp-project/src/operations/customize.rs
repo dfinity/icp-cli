@@ -591,6 +591,22 @@ fn idl_value_kind(v: &IDLValue) -> &'static str {
     }
 }
 
+/// The field id one segment of a field path addresses.
+///
+/// Digits name a field by its id rather than by a hashed name: that is how a
+/// tuple's elements are addressed — `record { nat; text }` has fields `0` and
+/// `1` — and how a record written as `record { 0 = ... }` names its own. It is
+/// Candid's spelling too, where an unquoted number is an id and a quoted one a
+/// name, so `.0` here reaches the same field `0` does there. A path has no
+/// quoting of its own, so a field genuinely *named* "0" cannot be addressed;
+/// nothing is known to write one.
+fn segment_id(segment: &str) -> u32 {
+    match segment.parse::<u32>() {
+        Ok(id) => id,
+        Err(_) => Label::Named(segment.to_owned()).get_id(),
+    }
+}
+
 fn substitute_value(
     value: &mut IDLValue,
     fields: &[String],
@@ -616,7 +632,7 @@ fn substitute_value(
         }
         IDLValue::Record(record_fields) => {
             let field_name = &fields[0];
-            let target_id = Label::Named(field_name.clone()).get_id();
+            let target_id = segment_id(field_name);
             match record_fields
                 .iter_mut()
                 .find(|f| f.id.get_id() == target_id)
@@ -655,6 +671,36 @@ fn substitute_field(
         replacement,
         customize_path,
     )
+}
+
+/// Renumber every variant in an answer to the only index an untyped encoding
+/// can carry.
+///
+/// A prompt knows the type it is asking at, so the value it comes back with
+/// numbers the chosen case by its position in that type — `b` of
+/// `variant { a; b }` is case 1. The args are encoded untyped, though, from the
+/// values alone, and a value on its own describes a variant of exactly the one
+/// case it holds, where the only valid index is 0. Left as it came, case 1 is
+/// written against a one-case type and the canister cannot decode it at all —
+/// after every question has already been answered.
+///
+/// Zeroing it loses nothing: the encoding then says `variant { b }`, which is a
+/// subtype of the `variant { a; b }` the canister declares and decodes as the
+/// same value. Candid's own deserializer numbers variants this way for exactly
+/// this reason.
+fn renumber_variants(value: &mut IDLValue) {
+    match value {
+        IDLValue::Variant(variant) => {
+            variant.1 = 0;
+            renumber_variants(&mut variant.0.val);
+        }
+        IDLValue::Opt(inner) => renumber_variants(inner),
+        IDLValue::Vec(values) => values.iter_mut().for_each(renumber_variants),
+        IDLValue::Record(fields) => fields
+            .iter_mut()
+            .for_each(|f| renumber_variants(&mut f.val)),
+        _ => {}
+    }
 }
 
 /// A canister's init args from the manifest, as the Candid values the option's
@@ -765,11 +811,14 @@ impl CustomizePlan {
         mut ask: impl FnMut(&CustomizePrompt) -> Result<IDLValue, candid_parser::Error>,
     ) -> Result<Customizations, ResolveCustomizationsError> {
         for prompt in &self.prompts {
-            let value = ask(prompt).context(PromptSnafu {
+            let mut value = ask(prompt).context(PromptSnafu {
                 canisters: &prompt.canisters,
                 target: prompt.target.describe(),
                 path: &self.customize_path,
             })?;
+            // The answer is about to be substituted into args that are encoded
+            // from their values alone. See [`renumber_variants`].
+            renumber_variants(&mut value);
 
             match &prompt.target {
                 PlannedTarget::InitArgField { field_path } => apply_answer(
@@ -992,7 +1041,7 @@ pub fn plan_customizations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candid::types::value::IDLField;
+    use candid::types::value::{IDLField, VariantValue};
     use std::collections::HashMap as StdHashMap;
 
     /// A [`FileSystem`] holding one project directory's files in memory, so
@@ -1224,6 +1273,54 @@ mod tests {
         } else {
             panic!("expected record");
         }
+    }
+
+    #[test]
+    fn substitute_into_a_tuple_element() {
+        // A tuple's elements are fields `0`, `1`, ... — addressable only if a
+        // numeric segment is read as a field id rather than hashed as a name.
+        let mut args = parse_idl_args(r#"(record { 7 : nat64; "x" : text })"#).unwrap();
+        let path = parse_field_path(".1").unwrap();
+        substitute_field(
+            &mut args,
+            &path,
+            IDLValue::Text("y".to_string()),
+            Path::new("test.yaml"),
+        )
+        .unwrap();
+        let IDLValue::Record(fields) = &args.args[0] else {
+            panic!("expected record");
+        };
+        assert_eq!(fields[1].val, IDLValue::Text("y".to_string()));
+        // The element the path did not name is untouched.
+        assert_eq!(fields[0].val, IDLValue::Nat64(7));
+    }
+
+    #[test]
+    fn substitute_into_a_numerically_named_record_field() {
+        let mut args = parse_idl_args("(record { 0 = 7 : nat64 })").unwrap();
+        let path = parse_field_path(".0").unwrap();
+        substitute_field(
+            &mut args,
+            &path,
+            IDLValue::Nat64(42),
+            Path::new("test.yaml"),
+        )
+        .unwrap();
+        let IDLValue::Record(fields) = &args.args[0] else {
+            panic!("expected record");
+        };
+        assert_eq!(fields[0].val, IDLValue::Nat64(42));
+    }
+
+    /// A name is still hashed: `0` and a field called "0" are different fields,
+    /// and only the former is what a numeric segment reaches.
+    #[test]
+    fn segment_id_reads_digits_as_an_id_and_everything_else_as_a_name() {
+        assert_eq!(segment_id("0"), 0);
+        assert_eq!(segment_id("1"), 1);
+        assert_eq!(segment_id("supply"), Label::Named("supply".into()).get_id());
+        assert_ne!(segment_id("0"), Label::Named("0".into()).get_id());
     }
 
     #[test]
@@ -2056,6 +2153,65 @@ options:
                 Path::new(CUSTOMIZE_FILE),
             )
             .is_err()
+        );
+    }
+
+    /// A prompt numbers the case it was answered with by its position in the
+    /// type it asked at, but the args are encoded from their values alone,
+    /// where a variant has the one case it holds and the only valid index is 0.
+    /// Left as it came, the canister could not decode its own init args.
+    #[test]
+    fn resolve_renumbers_an_answered_variant_so_the_args_encode() {
+        let manifest = CustomizeManifest {
+            options: vec![CustomizeOption {
+                canister: crefs(&["c"]),
+                description: "desc".to_string(),
+                target: CustomizeTarget::InitArgField {
+                    field_path: ".mode".to_string(),
+                    candid_type: "variant { fast; slow }".to_string(),
+                },
+            }],
+        };
+        let init_args = HashMap::from([(
+            "c".to_string(),
+            Some(CanisterArgs::Text {
+                content: "(record { mode = variant { fast } })".to_string(),
+                format: ArgsFormat::Candid,
+            }),
+        )]);
+        let plan = plan_customizations(
+            &manifest,
+            &["c".to_string()],
+            InitArgsSource::Manifest(&init_args),
+            Path::new(CUSTOMIZE_FILE),
+        )
+        .unwrap();
+
+        // What `assist` hands back for the *second* case of the type it asked
+        // at: the index is that case's position in the declared variant.
+        let answered = plan
+            .resolve(|_| {
+                Ok(IDLValue::Variant(VariantValue(
+                    Box::new(IDLField {
+                        id: Label::Named("slow".to_string()),
+                        val: IDLValue::Null,
+                    }),
+                    1,
+                )))
+            })
+            .unwrap();
+
+        let bytes = answered.init_args["c"].to_bytes().expect("encodes");
+        let (env, _) =
+            CandidSource::Text("type T = record { mode : variant { fast; slow } }; service : {}")
+                .load()
+                .unwrap();
+        let ty = env.find_type("T").unwrap().clone();
+        let decoded = IDLArgs::from_bytes_with_types(&bytes, &env, &[ty])
+            .expect("the canister must be able to decode its own init args");
+        assert_eq!(
+            decoded.args[0].to_string(),
+            "record { mode = variant { slow } }"
         );
     }
 }

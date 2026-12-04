@@ -465,6 +465,21 @@ reinstalled; `upgrade_args` are passed when it is upgraded. A canister that
 omits `upgrade_args` is upgraded with its `init_args`. Both fields take the same
 forms, and `--args` / `--args-file` on `icp deploy` override either of them.
 
+These fields say *what to pass*, never *whether to install*. Declaring either
+does not make `icp deploy` upgrade a canister whose WASM has not changed — such
+a canister is not upgraded, and not stopped, either way. See
+[Unchanged WASM](../concepts/build-deploy-sync.md#unchanged-wasm).
+
+So **changing only `upgrade_args` has no effect until you ask for the upgrade**:
+
+```bash
+icp deploy --mode upgrade
+```
+
+`--args` and `--args-file` behave differently from the manifest here: they imply
+`--mode upgrade`, so arguments you type on the command line are delivered even
+when the WASM is unchanged — `--args '()'` included.
+
 A plain string is shorthand for inline Candid content:
 
 ```yaml

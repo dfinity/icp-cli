@@ -421,7 +421,8 @@ or a “detached” canister on a network.</p>
 <h6 id="options-5"><strong>Options:</strong></h6>
 <ul>
 <li>
-<p><code>-m</code>, <code>--mode &#x3C;MODE></code> — Specifies the mode of canister installation</p>
+<p><code>-m</code>, <code>--mode &#x3C;MODE></code> — Specifies the mode of canister installation.</p>
+<p><code>auto</code> (the default) installs into an empty canister and upgrades one that already has code — except when the canister already runs this exact wasm, in which case nothing is installed and the canister is not stopped. Arguments given with <code>--args</code> or <code>--args-file</code> imply <code>upgrade</code>, even <code>()</code>. Pass <code>upgrade</code> to install regardless and re-run <code>post_upgrade</code>.</p>
 <p>Default value: <code>auto</code></p>
 <p>Possible values: <code>auto</code>, <code>install</code>, <code>reinstall</code>, <code>upgrade</code></p>
 </li>
@@ -448,10 +449,10 @@ Discard canister main memory; only <code>stable</code> variables survive. Danger
 <p><code>--wasm &#x3C;WASM></code> — Path to the WASM file to install. Uses the build output if not explicitly provided</p>
 </li>
 <li>
-<p><code>--args &#x3C;ARGS></code> — Inline arguments, interpreted per <code>--args-format</code> (Candid by default)</p>
+<p><code>--args &#x3C;ARGS></code> — Inline arguments, interpreted per <code>--args-format</code> (Candid by default). Implies <code>--mode upgrade</code>, even <code>()</code></p>
 </li>
 <li>
-<p><code>--args-file &#x3C;ARGS_FILE></code> — Path to a file containing arguments</p>
+<p><code>--args-file &#x3C;ARGS_FILE></code> — Path to a file containing arguments. Implies <code>--mode upgrade</code></p>
 </li>
 <li>
 <p><code>--args-format &#x3C;ARGS_FORMAT></code> — Format of the arguments</p>
@@ -1077,7 +1078,8 @@ using —args or —args-file:</p>
 <h6 id="options-29"><strong>Options:</strong></h6>
 <ul>
 <li>
-<p><code>-m</code>, <code>--mode &#x3C;MODE></code> — Specifies the mode of canister installation</p>
+<p><code>-m</code>, <code>--mode &#x3C;MODE></code> — Specifies the mode of canister installation.</p>
+<p><code>auto</code> (the default) installs into an empty canister and upgrades one that already has code — except when the canister already runs this exact wasm, in which case nothing is installed and the canister is not stopped. A manifest’s <code>init_args</code> and <code>upgrade_args</code> do not change that; <code>--args</code> and <code>--args-file</code> do, even <code>()</code>. Pass <code>upgrade</code> to install regardless and re-run <code>post_upgrade</code> with the manifest’s <code>upgrade_args</code>.</p>
 <p>Default value: <code>auto</code></p>
 <p>Possible values: <code>auto</code>, <code>install</code>, <code>reinstall</code>, <code>upgrade</code></p>
 </li>
@@ -1114,10 +1116,10 @@ using —args or —args-file:</p>
 <p><code>--json</code> — Output command results as JSON</p>
 </li>
 <li>
-<p><code>--args &#x3C;ARGS></code> — Inline arguments, interpreted per <code>--args-format</code> (Candid by default)</p>
+<p><code>--args &#x3C;ARGS></code> — Inline arguments, interpreted per <code>--args-format</code> (Candid by default). Implies <code>--mode upgrade</code>, even <code>()</code></p>
 </li>
 <li>
-<p><code>--args-file &#x3C;ARGS_FILE></code> — Path to a file containing arguments</p>
+<p><code>--args-file &#x3C;ARGS_FILE></code> — Path to a file containing arguments. Implies <code>--mode upgrade</code></p>
 </li>
 <li>
 <p><code>--args-format &#x3C;ARGS_FORMAT></code> — Format of the arguments</p>

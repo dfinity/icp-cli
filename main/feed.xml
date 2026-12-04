@@ -6,9 +6,41 @@
     <description>Command-line tool for developing and deploying applications on the Internet Computer Protocol (ICP).</description>
     <language>en-us</language>
     <copyright>DFINITY Foundation</copyright>
-    <lastBuildDate>Thu, 03 Dec 2026 06:36:36 GMT</lastBuildDate>
-    <pubDate>Mon, 23 Nov 2026 23:33:37 GMT</pubDate>
+    <lastBuildDate>Fri, 04 Dec 2026 20:37:55 GMT</lastBuildDate>
+    <pubDate>Fri, 04 Dec 2026 20:37:01 GMT</pubDate>
     <atom:link href="https://cli.internetcomputer.org/feed.xml" rel="self" type="application/rss+xml"/>
+    <item>
+      <title>CLI Reference</title>
+      <link>https://cli.internetcomputer.org/main/reference/cli/</link>
+      <description>Auto-generated reference of all icp CLI commands, subcommands, and flags with usage examples.</description>
+      <pubDate>Fri, 04 Dec 2026 20:37:01 GMT</pubDate>
+      <guid isPermaLink="true">https://cli.internetcomputer.org/main/reference/cli/</guid>
+      <dc:creator>DFINITY Foundation</dc:creator>
+    </item>
+    <item>
+      <title>Configuration Reference</title>
+      <link>https://cli.internetcomputer.org/main/reference/configuration/</link>
+      <description>Complete schema reference for icp.yaml project configuration including canisters, networks, and environments.</description>
+      <pubDate>Fri, 04 Dec 2026 20:37:01 GMT</pubDate>
+      <guid isPermaLink="true">https://cli.internetcomputer.org/main/reference/configuration/</guid>
+      <dc:creator>DFINITY Foundation</dc:creator>
+    </item>
+    <item>
+      <title>Local Development</title>
+      <link>https://cli.internetcomputer.org/main/guides/local-development/</link>
+      <description>Day-to-day edit-build-deploy workflow for developing and testing canisters on a local ICP network.</description>
+      <pubDate>Fri, 04 Dec 2026 20:37:01 GMT</pubDate>
+      <guid isPermaLink="true">https://cli.internetcomputer.org/main/guides/local-development/</guid>
+      <dc:creator>DFINITY Foundation</dc:creator>
+    </item>
+    <item>
+      <title>Build, Deploy, Sync</title>
+      <link>https://cli.internetcomputer.org/main/concepts/build-deploy-sync/</link>
+      <description>Understand the three phases that move canister source code to a running, configured state on the Internet Computer.</description>
+      <pubDate>Fri, 04 Dec 2026 20:37:01 GMT</pubDate>
+      <guid isPermaLink="true">https://cli.internetcomputer.org/main/concepts/build-deploy-sync/</guid>
+      <dc:creator>DFINITY Foundation</dc:creator>
+    </item>
     <item>
       <title>Project Model</title>
       <link>https://cli.internetcomputer.org/main/concepts/project-model/</link>
@@ -42,14 +74,6 @@
       <dc:creator>DFINITY Foundation</dc:creator>
     </item>
     <item>
-      <title>CLI Reference</title>
-      <link>https://cli.internetcomputer.org/main/reference/cli/</link>
-      <description>Auto-generated reference of all icp CLI commands, subcommands, and flags with usage examples.</description>
-      <pubDate>Wed, 11 Nov 2026 20:59:51 GMT</pubDate>
-      <guid isPermaLink="true">https://cli.internetcomputer.org/main/reference/cli/</guid>
-      <dc:creator>DFINITY Foundation</dc:creator>
-    </item>
-    <item>
       <title>Migrating from dfx</title>
       <link>https://cli.internetcomputer.org/main/migration/from-dfx/</link>
       <description>Transition from dfx to icp-cli with a side-by-side comparison of configuration, commands, and deployment models.</description>
@@ -79,14 +103,6 @@
       <description>Target specific Internet Computer subnets for geographic, replication, or colocation requirements when deploying canisters.</description>
       <pubDate>Wed, 07 Oct 2026 05:24:13 GMT</pubDate>
       <guid isPermaLink="true">https://cli.internetcomputer.org/main/guides/deploying-to-specific-subnets/</guid>
-      <dc:creator>DFINITY Foundation</dc:creator>
-    </item>
-    <item>
-      <title>Configuration Reference</title>
-      <link>https://cli.internetcomputer.org/main/reference/configuration/</link>
-      <description>Complete schema reference for icp.yaml project configuration including canisters, networks, and environments.</description>
-      <pubDate>Wed, 09 Sep 2026 08:20:42 GMT</pubDate>
-      <guid isPermaLink="true">https://cli.internetcomputer.org/main/reference/configuration/</guid>
       <dc:creator>DFINITY Foundation</dc:creator>
     </item>
     <item>
@@ -143,14 +159,6 @@
       <description>Author a WebAssembly sync plugin in Rust that runs sandboxed post-deployment logic against a canister during icp sync.</description>
       <pubDate>Tue, 08 Sep 2026 13:55:36 GMT</pubDate>
       <guid isPermaLink="true">https://cli.internetcomputer.org/main/guides/writing-sync-plugins/</guid>
-      <dc:creator>DFINITY Foundation</dc:creator>
-    </item>
-    <item>
-      <title>Build, Deploy, Sync</title>
-      <link>https://cli.internetcomputer.org/main/concepts/build-deploy-sync/</link>
-      <description>Understand the three phases that move canister source code to a running, configured state on the Internet Computer.</description>
-      <pubDate>Tue, 08 Sep 2026 13:55:36 GMT</pubDate>
-      <guid isPermaLink="true">https://cli.internetcomputer.org/main/concepts/build-deploy-sync/</guid>
       <dc:creator>DFINITY Foundation</dc:creator>
     </item>
     <item>
@@ -215,14 +223,6 @@
       <description>Overview of core icp-cli concepts including project model, build lifecycle, environments, recipes, and canister discovery.</description>
       <pubDate>Wed, 15 Jul 2026 15:42:07 GMT</pubDate>
       <guid isPermaLink="true">https://cli.internetcomputer.org/main/concepts/</guid>
-      <dc:creator>DFINITY Foundation</dc:creator>
-    </item>
-    <item>
-      <title>Local Development</title>
-      <link>https://cli.internetcomputer.org/main/guides/local-development/</link>
-      <description>Day-to-day edit-build-deploy workflow for developing and testing canisters on a local ICP network.</description>
-      <pubDate>Sun, 07 Jun 2026 14:12:41 GMT</pubDate>
-      <guid isPermaLink="true">https://cli.internetcomputer.org/main/guides/local-development/</guid>
       <dc:creator>DFINITY Foundation</dc:creator>
     </item>
     <item>

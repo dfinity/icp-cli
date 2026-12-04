@@ -40,6 +40,12 @@ icp deploy my-canister
 
 **Tip:** `icp deploy` always builds first. If you want to verify compilation before deploying, run `icp build` separately.
 
+**Tip:** A canister whose WASM did not change is not upgraded, and so is never
+stopped — it keeps serving while the rest of the deploy runs. This is the usual
+case for a frontend or asset canister, whose contents are uploaded by the sync
+phase rather than baked into its WASM. See
+[Unchanged WASM](../concepts/build-deploy-sync.md#unchanged-wasm).
+
 ### Testing Changes
 
 Call methods on your canister:

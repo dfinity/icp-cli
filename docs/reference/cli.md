@@ -324,7 +324,9 @@ Install a built WASM to a canister on a network
 
 ###### **Options:**
 
-* `-m`, `--mode <MODE>` — Specifies the mode of canister installation
+* `-m`, `--mode <MODE>` — Specifies the mode of canister installation.
+
+   `auto` (the default) installs into an empty canister and upgrades one that already has code — except when the canister already runs this exact wasm, in which case nothing is installed and the canister is not stopped. Arguments given with `--args` or `--args-file` imply `upgrade`, even `()`. Pass `upgrade` to install regardless and re-run `post_upgrade`.
 
   Default value: `auto`
 
@@ -345,8 +347,8 @@ Install a built WASM to a canister on a network
     Discard canister main memory; only `stable` variables survive. Dangerous — heap state is lost
 
 * `--wasm <WASM>` — Path to the WASM file to install. Uses the build output if not explicitly provided
-* `--args <ARGS>` — Inline arguments, interpreted per `--args-format` (Candid by default)
-* `--args-file <ARGS_FILE>` — Path to a file containing arguments
+* `--args <ARGS>` — Inline arguments, interpreted per `--args-format` (Candid by default). Implies `--mode upgrade`, even `()`
+* `--args-file <ARGS_FILE>` — Path to a file containing arguments. Implies `--mode upgrade`
 * `--args-format <ARGS_FORMAT>` — Format of the arguments
 
   Default value: `candid`
@@ -1038,7 +1040,9 @@ using --args or --args-file:
 
 ###### **Options:**
 
-* `-m`, `--mode <MODE>` — Specifies the mode of canister installation
+* `-m`, `--mode <MODE>` — Specifies the mode of canister installation.
+
+   `auto` (the default) installs into an empty canister and upgrades one that already has code — except when the canister already runs this exact wasm, in which case nothing is installed and the canister is not stopped. A manifest's `init_args` and `upgrade_args` do not change that; `--args` and `--args-file` do, even `()`. Pass `upgrade` to install regardless and re-run `post_upgrade` with the manifest's `upgrade_args`.
 
   Default value: `auto`
 
@@ -1058,8 +1062,8 @@ using --args or --args-file:
 * `--identity <IDENTITY>` — The user identity to run this command as
 * `-e`, `--environment <ENVIRONMENT>` — Override the environment to build for and deploy to. By default, the local environment is used
 * `--json` — Output command results as JSON
-* `--args <ARGS>` — Inline arguments, interpreted per `--args-format` (Candid by default)
-* `--args-file <ARGS_FILE>` — Path to a file containing arguments
+* `--args <ARGS>` — Inline arguments, interpreted per `--args-format` (Candid by default). Implies `--mode upgrade`, even `()`
+* `--args-file <ARGS_FILE>` — Path to a file containing arguments. Implies `--mode upgrade`
 * `--args-format <ARGS_FORMAT>` — Format of the arguments
 
   Default value: `candid`

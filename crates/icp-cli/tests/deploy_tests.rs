@@ -413,6 +413,484 @@ async fn deploy_twice_should_succeed() {
         .stdout(eq("(\"Hello, test!\")").trim());
 }
 
+/// A redeploy whose wasm has not changed leaves the canister alone: an upgrade
+/// would stop it, reinstall the identical module and start it again, taking it
+/// out of service for nothing. The notice is the observable part — the skip
+/// itself is the absence of a stop.
+#[tokio::test]
+async fn deploy_twice_leaves_an_unchanged_canister_running() {
+    let ctx = TestContext::new();
+
+    let project_dir = ctx.create_project_dir("icp");
+
+    // A fixed vendored wasm, so the second build produces identical bytes.
+    let wasm = ctx.make_asset("example_icp_mo.wasm");
+
+    let pm = formatdoc! {r#"
+        canisters:
+          - name: my-canister
+            build:
+              steps:
+                - type: script
+                  command: cp '{wasm}' "$ICP_WASM_OUTPUT_PATH"
+
+        {NETWORK_RANDOM_PORT}
+        {ENVIRONMENT_RANDOM_PORT}
+    "#};
+
+    write_string(&project_dir.join("icp.yaml"), &pm).expect("failed to write project manifest");
+
+    let _g = ctx.start_network_in(&project_dir, "random-network").await;
+    ctx.ping_until_healthy(&project_dir, "random-network");
+
+    clients::icp(&ctx, &project_dir, Some("random-environment".to_string()))
+        .mint_cycles(10 * TRILLION);
+
+    // First deploy installs into an empty canister, so there is nothing to skip.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["deploy", "--environment", "random-environment"])
+        .assert()
+        .success()
+        .stderr(contains("Already up to date").not());
+
+    // Second deploy finds the same module already installed.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["deploy", "--environment", "random-environment"])
+        .assert()
+        .success()
+        .stderr(contains("Already up to date: my-canister"));
+
+    // The canister still answers, having never been stopped.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "canister",
+            "call",
+            "my-canister",
+            "greet",
+            "(\"test\")",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .success()
+        .stdout(eq("(\"Hello, test!\")").trim());
+}
+
+/// `--mode upgrade` is an instruction rather than a guess, so it reinstalls an
+/// unchanged module instead of skipping it. This is the escape hatch for a
+/// canister whose `post_upgrade` needs to run again.
+#[tokio::test]
+async fn deploy_mode_upgrade_reinstalls_an_unchanged_canister() {
+    let ctx = TestContext::new();
+
+    let project_dir = ctx.create_project_dir("icp");
+    let wasm = ctx.make_asset("example_icp_mo.wasm");
+
+    let pm = formatdoc! {r#"
+        canisters:
+          - name: my-canister
+            build:
+              steps:
+                - type: script
+                  command: cp '{wasm}' "$ICP_WASM_OUTPUT_PATH"
+
+        {NETWORK_RANDOM_PORT}
+        {ENVIRONMENT_RANDOM_PORT}
+    "#};
+
+    write_string(&project_dir.join("icp.yaml"), &pm).expect("failed to write project manifest");
+
+    let _g = ctx.start_network_in(&project_dir, "random-network").await;
+    ctx.ping_until_healthy(&project_dir, "random-network");
+
+    clients::icp(&ctx, &project_dir, Some("random-environment".to_string()))
+        .mint_cycles(10 * TRILLION);
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["deploy", "--environment", "random-environment"])
+        .assert()
+        .success();
+
+    // Same wasm, but the mode was named: the upgrade happens.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "deploy",
+            "--mode",
+            "upgrade",
+            "--yes",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .success()
+        .stderr(contains("Already up to date").not());
+}
+
+/// Arguments named with `--args` are an instruction too, even an empty `()`
+/// that a manifest's `init_args` would be skipped with: the upgrade happens.
+#[tokio::test]
+async fn deploy_with_empty_args_upgrades_an_unchanged_canister() {
+    let ctx = TestContext::new();
+
+    let project_dir = ctx.create_project_dir("icp");
+    let wasm = ctx.make_asset("example_icp_mo.wasm");
+
+    let pm = formatdoc! {r#"
+        canisters:
+          - name: my-canister
+            build:
+              steps:
+                - type: script
+                  command: cp '{wasm}' "$ICP_WASM_OUTPUT_PATH"
+
+        {NETWORK_RANDOM_PORT}
+        {ENVIRONMENT_RANDOM_PORT}
+    "#};
+
+    write_string(&project_dir.join("icp.yaml"), &pm).expect("failed to write project manifest");
+
+    let _g = ctx.start_network_in(&project_dir, "random-network").await;
+    ctx.ping_until_healthy(&project_dir, "random-network");
+
+    clients::icp(&ctx, &project_dir, Some("random-environment".to_string()))
+        .mint_cycles(10 * TRILLION);
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["deploy", "--environment", "random-environment"])
+        .assert()
+        .success();
+
+    // Same wasm and empty args, but the args were named: the upgrade happens.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "deploy",
+            "my-canister",
+            "--args",
+            "()",
+            "--yes",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .success()
+        .stderr(contains("Already up to date").not());
+}
+
+/// Manifest arguments do not force an install. What a running canister was
+/// actually given is unknowable from here — the deploy that installed it may
+/// have run on another machine — so `init_args` and `upgrade_args` say what to
+/// pass, never whether to pass it.
+#[cfg(unix)] // moc
+#[tokio::test]
+async fn deploy_twice_skips_an_unchanged_canister_that_takes_manifest_args() {
+    let ctx = TestContext::new();
+
+    let project_dir = ctx.create_project_dir("icp");
+    ctx.copy_asset_dir("echo_install_arg_canister", &project_dir);
+
+    let pm = formatdoc! {r#"
+        canisters:
+          - name: my-canister
+            recipe:
+              type: "@dfinity/motoko@v4.0.0"
+              configuration:
+                main: main.mo
+                args: ""
+            init_args: "(opt 1 : opt nat8)"
+            upgrade_args: "(opt 77 : opt nat8)"
+
+        {NETWORK_RANDOM_PORT}
+        {ENVIRONMENT_RANDOM_PORT}
+    "#};
+
+    write_string(&project_dir.join("icp.yaml"), &pm).expect("failed to write project manifest");
+
+    let _g = ctx.start_network_in(&project_dir, "random-network").await;
+    ctx.ping_until_healthy(&project_dir, "random-network");
+
+    clients::icp(&ctx, &project_dir, Some("random-environment".to_string()))
+        .mint_cycles(10 * TRILLION);
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "deploy",
+            "my-canister",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .success();
+
+    // Declaring `upgrade_args` no longer keeps the upgrade alive: the wasm is
+    // the same, so the canister is left running and 77 is never delivered.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "deploy",
+            "my-canister",
+            "--yes",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .success()
+        .stderr(contains("Already up to date: my-canister"));
+
+    // `--mode upgrade` is the way to ask for them, and does deliver them.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "deploy",
+            "my-canister",
+            "--yes",
+            "--mode",
+            "upgrade",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .success();
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "canister",
+            "call",
+            "--environment",
+            "random-environment",
+            "my-canister",
+            "get",
+            "()",
+        ])
+        .assert()
+        .success()
+        .stdout(eq("(\"77\")").trim());
+}
+
+/// Arguments typed on the command line imply `--mode upgrade`: an unchanged
+/// wasm is installed anyway rather than silently dropping them.
+#[cfg(unix)] // moc
+#[tokio::test]
+async fn deploy_with_args_installs_an_unchanged_canister() {
+    let ctx = TestContext::new();
+
+    let project_dir = ctx.create_project_dir("icp");
+    ctx.copy_asset_dir("echo_install_arg_canister", &project_dir);
+
+    let pm = formatdoc! {r#"
+        canisters:
+          - name: my-canister
+            recipe:
+              type: "@dfinity/motoko@v4.0.0"
+              configuration:
+                main: main.mo
+                args: ""
+            init_args: "(opt 1 : opt nat8)"
+
+        {NETWORK_RANDOM_PORT}
+        {ENVIRONMENT_RANDOM_PORT}
+    "#};
+
+    write_string(&project_dir.join("icp.yaml"), &pm).expect("failed to write project manifest");
+
+    let _g = ctx.start_network_in(&project_dir, "random-network").await;
+    ctx.ping_until_healthy(&project_dir, "random-network");
+
+    clients::icp(&ctx, &project_dir, Some("random-environment".to_string()))
+        .mint_cycles(10 * TRILLION);
+
+    // Installs with the manifest's 1.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "deploy",
+            "my-canister",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .success();
+
+    // The wasm has not changed, but 2 was typed here and must not be dropped.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "deploy",
+            "my-canister",
+            "--yes",
+            "--args",
+            "(opt 2 : opt nat8)",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .success()
+        .stderr(contains("Already up to date").not());
+
+    // `lastArg` is transient, so a 2 here means the upgrade ran and handed the
+    // typed args back to the class body. A skip would have left 1.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "canister",
+            "call",
+            "--environment",
+            "random-environment",
+            "my-canister",
+            "get",
+            "()",
+        ])
+        .assert()
+        .success()
+        .stdout(eq("(\"2\")").trim());
+}
+
+/// The ordinary case still upgrades: a wasm that actually changed is installed.
+#[cfg(unix)] // moc
+#[tokio::test]
+async fn deploy_installs_when_the_wasm_changes() {
+    let ctx = TestContext::new();
+
+    let project_dir = ctx.create_project_dir("icp");
+    // Brought in for its `mops.toml`; `main.mo` is replaced below.
+    ctx.copy_asset_dir("echo_install_arg_canister", &project_dir);
+
+    let pm = formatdoc! {r#"
+        canisters:
+          - name: my-canister
+            recipe:
+              type: "@dfinity/motoko@v4.0.0"
+              configuration:
+                main: main.mo
+                args: ""
+
+        {NETWORK_RANDOM_PORT}
+        {ENVIRONMENT_RANDOM_PORT}
+    "#};
+
+    write_string(&project_dir.join("icp.yaml"), &pm).expect("failed to write project manifest");
+
+    let main_mo = project_dir.join("main.mo");
+    write_string(
+        &main_mo,
+        indoc! {r#"
+            persistent actor {
+                public query func get() : async Text { "before" };
+            };
+        "#},
+    )
+    .expect("failed to write main.mo");
+
+    let _g = ctx.start_network_in(&project_dir, "random-network").await;
+    ctx.ping_until_healthy(&project_dir, "random-network");
+
+    clients::icp(&ctx, &project_dir, Some("random-environment".to_string()))
+        .mint_cycles(10 * TRILLION);
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["deploy", "--environment", "random-environment"])
+        .assert()
+        .success();
+
+    // Change the source, so the build produces a different module.
+    write_string(
+        &main_mo,
+        indoc! {r#"
+            persistent actor {
+                public query func get() : async Text { "after" };
+            };
+        "#},
+    )
+    .expect("failed to rewrite main.mo");
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["deploy", "--yes", "--environment", "random-environment"])
+        .assert()
+        .success()
+        .stderr(contains("Already up to date").not());
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "canister",
+            "call",
+            "--environment",
+            "random-environment",
+            "my-canister",
+            "get",
+            "()",
+        ])
+        .assert()
+        .success()
+        .stdout(eq("(\"after\")").trim());
+}
+
+/// A canister left alone is reported even when a different canister's install
+/// fails. The whole point of the notice is the run where nobody saw the task
+/// widgets, and a failing deploy is not a reason to leave the untouched
+/// canister unaccounted for.
+#[tokio::test]
+async fn deploy_reports_an_unchanged_canister_when_another_install_fails() {
+    let ctx = TestContext::new();
+
+    let project_dir = ctx.create_project_dir("icp");
+    let wasm = ctx.make_asset("example_icp_mo.wasm");
+
+    // `broken` builds bytes that are not a wasm module, so its install fails
+    // every time while `good` installs, and then stays unchanged.
+    let pm = formatdoc! {r#"
+        canisters:
+          - name: good
+            build:
+              steps:
+                - type: script
+                  command: cp '{wasm}' "$ICP_WASM_OUTPUT_PATH"
+          - name: broken
+            build:
+              steps:
+                - type: script
+                  command: printf 'not a wasm module' > "$ICP_WASM_OUTPUT_PATH"
+
+        {NETWORK_RANDOM_PORT}
+        {ENVIRONMENT_RANDOM_PORT}
+    "#};
+
+    write_string(&project_dir.join("icp.yaml"), &pm).expect("failed to write project manifest");
+
+    let _g = ctx.start_network_in(&project_dir, "random-network").await;
+    ctx.ping_until_healthy(&project_dir, "random-network");
+
+    clients::icp(&ctx, &project_dir, Some("random-environment".to_string()))
+        .mint_cycles(10 * TRILLION);
+
+    // First deploy: `good` installs, `broken` fails. `--yes` skips the candid
+    // compatibility check, which has no interface to read from the bad module.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["deploy", "--yes", "--environment", "random-environment"])
+        .assert()
+        .failure();
+
+    // Second deploy: `good` is now unchanged and is skipped, `broken` fails
+    // again. The deploy still fails, and still says what it left alone.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["deploy", "--yes", "--environment", "random-environment"])
+        .assert()
+        .failure()
+        .stderr(contains("Already up to date: good"));
+}
+
 /// Verifies that `deploy --subnet <id>` routes the canister to the requested subnet.
 ///
 /// The network is configured with multiple application subnets so the placement is an actual

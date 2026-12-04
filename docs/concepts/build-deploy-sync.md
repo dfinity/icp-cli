@@ -97,7 +97,7 @@ When deploying a canister for the first time:
 
 ### Subsequent Deployments
 
-When the canister already exists:
+When the canister already exists and the WASM has changed:
 
 1. The existing canister is located by ID
 2. The canister is **stopped** (waits for in-flight messages to finish)
@@ -106,6 +106,8 @@ When the canister already exists:
 5. Settings are updated if changed
 
 Stopping the canister before upgrading ensures no messages are being processed during the code swap, preventing potential data inconsistencies.
+
+When the WASM has *not* changed, steps 2 through 4 are skipped: nothing is installed and the canister is not stopped, so one that was running keeps running. See [Unchanged WASM](#unchanged-wasm) for the exact rule and how to override it.
 
 ## Sync Phase
 
@@ -179,7 +181,7 @@ The `icp deploy` command is a composite command that executes multiple steps in 
 
    This step enables canisters to discover each other without hardcoding IDs. See [Canister Discovery](canister-discovery.md) for details.
 4. **Update Settings** — Apply canister settings (controllers, memory allocation, compute allocation, etc.)
-5. **Install** — Install WASM code into canisters (always runs)
+5. **Install** — Install WASM code into canisters (skipped when the canister already runs this WASM — see [Unchanged WASM](#unchanged-wasm))
 6. **Sync** — Run post-deployment steps like asset uploads (only if sync steps are configured)
 
 ### Initial vs Follow-up Deployments
@@ -193,7 +195,8 @@ The `icp deploy` command is a composite command that executes multiple steps in 
 **Subsequent deployments:**
 - Skip the canister creation
 - Settings and Canister Environment Variables are applied if they've changed.
-- Canisters are stopped, WASM code is upgraded (preserving canister state), then canisters are restarted
+- If the WASM changed, canisters are stopped, the code is upgraded (preserving canister state), then canisters are restarted
+- If the WASM did not change, nothing is installed and the canister is not stopped — see [Unchanged WASM](#unchanged-wasm)
 
 Unlike `icp canister create` (which prints "already exists" and exits), `icp deploy` silently skips creation for existing canisters and continues with the remaining steps.
 
@@ -202,7 +205,8 @@ Unlike `icp canister create` (which prints "already exists" and exits), `icp dep
 The `--mode` flag controls how WASM is installed:
 
 ```bash
-# Auto (default) — install for new canisters, upgrade for existing
+# Auto (default) — install for new canisters, upgrade for existing,
+# and skip entirely when the WASM has not changed
 icp deploy
 
 # Install — only works on empty canisters
@@ -215,6 +219,79 @@ icp deploy --mode upgrade
 icp deploy --mode reinstall
 ```
 
+### Unchanged WASM
+
+Under the default `--mode auto`, `icp deploy` does not upgrade a canister that
+already runs the WASM being deployed. It reports the canister as skipped and
+moves on:
+
+```
+Installing canisters:
+  my-canister  Skipped (wasm unchanged)
+Already up to date: my-canister. Deploy with `--mode upgrade` to reinstall and re-run post_upgrade with the configured arguments.
+```
+
+This matters because an upgrade is not free. To install code, the Internet
+Computer requires the canister to be stopped first, so `icp deploy` stops it,
+installs, and starts it again — and between those points the canister answers
+no calls. Reinstalling a module byte-for-byte identical to the one already
+running buys nothing in exchange for that outage. The common case is a frontend
+or asset canister: its contents change on every deploy, but its WASM does not,
+and those contents are uploaded by the [sync phase](#sync-phase), which needs
+the canister *running*.
+
+A deploy skips the install only when all three of these hold:
+
+1. **The mode was inferred**, i.e. `--mode auto` (the default). A mode you name
+   explicitly is an instruction and is always carried out.
+2. **The module hashes match** — the SHA-256 of the WASM about to be installed
+   equals the hash the canister reports for the module it runs. The hash is the
+   canister's own, so a module installed by some other tool counts too.
+3. **No arguments were given on the command line.** `--args` and `--args-file`
+   imply `--mode upgrade`, even `--args '()'`: arguments you just typed are
+   always delivered rather than silently dropped.
+
+Every other phase of the deploy runs as usual. Settings and canister
+environment variables are still applied, and sync steps still run, so a
+frontend's assets are uploaded whether or not its WASM changed.
+
+#### Manifest install arguments do not affect the decision
+
+`init_args` and `upgrade_args` in your manifest say *what to pass*, never
+*whether to install*. A canister that declares them is skipped like any other
+when its WASM has not changed.
+
+This is deliberate. icp-cli cannot know which arguments the running canister
+actually received: the deploy that installed it may have run on another
+machine, from another branch, or against a manifest that has since been edited.
+The manifest is therefore no evidence that an upgrade would change anything,
+and treating it as evidence would mean upgrading on every deploy for any
+canister that declares an argument.
+
+The consequence is that **changing only `upgrade_args` needs `--mode upgrade`**.
+Editing that field changes nothing the deploy can detect, so nothing happens
+until you ask for the upgrade.
+
+#### Forcing an upgrade
+
+Pass `--mode upgrade` to install the WASM regardless:
+
+```bash
+icp deploy --mode upgrade
+```
+
+The upgrade uses the manifest's `upgrade_args`, falling back to its `init_args`.
+Use it when you have changed `upgrade_args`, or when you want `post_upgrade` to
+run again for any other reason — for example when the canister reads its
+[canister environment variables](canister-discovery.md) or other settings at
+upgrade time and caches them, and you have changed one.
+
+Passing arguments directly has the same effect, for the one deploy:
+
+```bash
+icp deploy --args '(opt 42 : opt nat8)'
+```
+
 ### Equivalent Individual Commands
 
 What `icp deploy` does can be broken down into:
@@ -224,7 +301,7 @@ icp build                         # 1. Build
 icp canister create               # 2. Create (if needed)
 # (canister env vars updated)     # 3. Set environment variables
 # (canister settings updated)     # 4. Sync settings
-icp canister install --mode auto  # 5. Install
+icp canister install --mode auto  # 5. Install (same skip applies)
 icp sync                          # 6. Sync (if configured)
 ```
 

@@ -8,6 +8,8 @@ air-gapped signing, extensions
 
 # Unreleased
 
+* feat: `icp deploy` in `--mode auto` (the default) no longer upgrades a canister whose wasm hasn't changed. Pass `--mode upgrade` to force the upgrade; `--args` and `--args-file` also force it. Behavior change: in `auto` mode, `upgrade_args` are no longer applied on their own; when the wasm is unchanged, the canister is not upgraded and the new `upgrade_args` are not delivered until you deploy with `--mode upgrade`.
+
 # v1.9.0
 
 * feat: `--untrusted`, on `build`, `deploy` and `sync`, holds a project someone else handed over to what it may read and run. Every file the project reads — manifests, argument and environment files, modules — must be under the project root and reached through no symlink. Each build step must be a pre-built module and each sync step a plugin, taken from a regular file in the project. A recipe is refused, wherever it is from. It expects to be run from the directory that holds `icp.yaml`, which it takes as the project root: it does not look in the directories above, and running from a subdirectory fails. `--project-root-override` names another directory. Anything else is refused before the command acts on it, naming what was found. The `.icp` directory is the tool's own state and is neither confined nor checked, so delete one that came with the project before running.

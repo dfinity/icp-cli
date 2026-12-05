@@ -35,8 +35,8 @@ use crate::operations::task::Reporter;
 
 use crate::operations::build::{BuildManyError, build_many};
 use crate::operations::customize::{
-    CUSTOMIZE_FILE, CustomizeManifest, UnknownCanisterError, validate_canister_refs,
-    warn_unread_member_customize_files,
+    CUSTOMIZE_FILE, CustomizeManifest, UnknownCanisterError, ValidateCustomizationsError,
+    validate_canister_refs, validate_customizations, warn_unread_member_customize_files,
 };
 
 #[derive(Debug, Snafu)]
@@ -231,6 +231,12 @@ pub enum BundleError {
 
     #[snafu(transparent)]
     CustomizeCanister { source: UnknownCanisterError },
+
+    // A bundle is answered by whoever extracts it, who has no file to fix. What
+    // the file gets wrong has to be caught here, while its author is the one
+    // being told.
+    #[snafu(transparent)]
+    CustomizeInvalid { source: ValidateCustomizationsError },
 
     #[snafu(display("failed to parse app manifest '{path}'"))]
     ParseAppManifest {
@@ -616,6 +622,7 @@ pub async fn create_bundle(
                 path: &customize_path,
             })?;
         validate_canister_refs(&manifest, &canister_names, &customize_path)?;
+        validate_customizations(&manifest, &customize_path)?;
     }
 
     write_archive(

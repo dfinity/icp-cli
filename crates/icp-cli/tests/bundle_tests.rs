@@ -1920,6 +1920,96 @@ fn bundle_rejects_customize_target_with_two_destinations() {
         .stderr(contains("not both").and(contains("`env`")));
 }
 
+/// A bundle is answered by whoever extracts it, who has no file to fix, so what
+/// the file gets wrong has to be caught while its author is still the one being
+/// told. A field path that does not parse is rejected as the file is read, so
+/// the message says where in the file it sits.
+#[test]
+fn bundle_rejects_customize_field_path_that_does_not_parse() {
+    let ctx = TestContext::new();
+    let project_dir = customize_workspace(&ctx);
+
+    write_string(
+        &project_dir.join("icp_customize.yaml"),
+        indoc::indoc! {r#"
+            variables:
+              - name: admin
+                description: "Administrator"
+                type: "principal"
+                targets:
+                  - canister: frontend
+                    field_path: ".admin."
+        "#},
+    )
+    .expect("failed to write customize manifest");
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["project", "bundle", "--output", "bundle.tar.gz"])
+        .assert()
+        .failure()
+        .stderr(contains("no field name after it").and(contains("icp_customize.yaml")));
+}
+
+/// The same for a `type` that is not a Candid type: nobody could be asked for a
+/// value of it, and nothing before the prompt would otherwise notice.
+#[test]
+fn bundle_rejects_customize_type_that_is_not_candid() {
+    let ctx = TestContext::new();
+    let project_dir = customize_workspace(&ctx);
+
+    write_string(
+        &project_dir.join("icp_customize.yaml"),
+        indoc::indoc! {r#"
+            variables:
+              - name: admin
+                description: "Administrator"
+                type: "prinicpal"
+                targets:
+                  - canister: frontend
+                    field_path: ".admin"
+        "#},
+    )
+    .expect("failed to write customize manifest");
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["project", "bundle", "--output", "bundle.tar.gz"])
+        .assert()
+        .failure()
+        .stderr(contains("invalid `type`").and(contains("\"admin\"")));
+}
+
+/// An environment variable's value is text, so a variable written into one has
+/// to have a spelling as text. A record does not, and the bundle is where that
+/// is caught rather than after the question has been asked.
+#[test]
+fn bundle_rejects_customize_composite_type_written_to_an_env_var() {
+    let ctx = TestContext::new();
+    let project_dir = customize_workspace(&ctx);
+
+    write_string(
+        &project_dir.join("icp_customize.yaml"),
+        indoc::indoc! {r#"
+            variables:
+              - name: limits
+                description: "Rate limits"
+                type: "record { soft : nat; hard : nat }"
+                targets:
+                  - canister: frontend
+                    env: LIMITS
+        "#},
+    )
+    .expect("failed to write customize manifest");
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["project", "bundle", "--output", "bundle.tar.gz"])
+        .assert()
+        .failure()
+        .stderr(contains("no spelling as text").and(contains("\"limits\"")));
+}
+
 /// A member's own customizations file is what that project uses when deployed on
 /// its own, so vendoring it is not an error — but the workspace reads only the
 /// root's file, and the member's variables would otherwise vanish silently.

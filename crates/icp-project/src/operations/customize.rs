@@ -59,9 +59,9 @@ impl TryFrom<CustomizeManifestRepr> for CustomizeManifest {
 
 /// How two targets are compared for addressing the same place.
 ///
-/// Field paths are compared parsed, so `.supply` and `0.supply` are recognised
-/// as the one destination they are. A path that does not parse is left out
-/// here, for [`plan_customizations`] to report as the malformed path it is.
+/// Field paths are compared by what they address rather than by how they are
+/// spelled, so `.supply` and `0.supply` are recognised as the one destination
+/// they are.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum DestinationKey {
     InitArgField {
@@ -84,12 +84,9 @@ fn check_destinations_are_unique(
         for target in &variable.targets {
             let key = match &target.destination {
                 Destination::EnvVar { name } => DestinationKey::EnvVar { name: name.clone() },
-                Destination::InitArgField { field_path } => match parse_field_path(field_path) {
-                    Ok(parsed) => DestinationKey::InitArgField {
-                        arg_index: parsed.arg_index,
-                        fields: parsed.fields,
-                    },
-                    Err(_) => continue,
+                Destination::InitArgField { field_path } => DestinationKey::InitArgField {
+                    arg_index: field_path.arg_index,
+                    fields: field_path.fields.clone(),
                 },
             };
             for reference in target.canister.iter() {
@@ -188,9 +185,11 @@ pub(crate) struct CustomizeTarget {
 /// What a target writes. Each addresses one or the other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Destination {
-    /// A field of the init args the canister is installed with. The type it is
-    /// asked at is the variable's, shared with that variable's other targets.
-    InitArgField { field_path: String },
+    /// A field of the init args the canister is installed with, already parsed:
+    /// a path that does not parse is a malformed file, not a question that can
+    /// be asked and then fail. The type it is asked at is the variable's, shared
+    /// with that variable's other targets.
+    InitArgField { field_path: FieldPath },
     /// One of the canister's environment variables. The variable need not be
     /// among the canister's manifest settings — the answer is laid over them
     /// either way.
@@ -201,7 +200,7 @@ impl Destination {
     /// How the place is named in messages about it.
     fn describe(&self) -> String {
         match self {
-            Self::InitArgField { field_path } => format!("field path {field_path:?}"),
+            Self::InitArgField { field_path } => format!("field path {:?}", field_path.text),
             Self::EnvVar { name } => format!("environment variable {name:?}"),
         }
     }
@@ -229,7 +228,9 @@ impl TryFrom<CustomizeTargetRepr> for CustomizeTarget {
             env,
         } = repr;
         let destination = match (field_path, env) {
-            (Some(field_path), None) => Destination::InitArgField { field_path },
+            (Some(field_path), None) => Destination::InitArgField {
+                field_path: parse_field_path(&field_path)?,
+            },
             (None, Some(name)) if name.is_empty() => {
                 return Err(ParseCustomizeTargetError::EmptyEnvVarName);
             }
@@ -253,18 +254,6 @@ impl TryFrom<CustomizeTargetRepr> for CustomizeTarget {
 /// writing nothing would be a place the variable does not reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CanisterRefs(Vec<CanisterRef>);
-
-impl CanisterRefs {
-    /// The references as one string, naming the target as a whole. Which of
-    /// several canisters a failure belongs to is reported separately.
-    fn joined(&self) -> String {
-        self.0
-            .iter()
-            .map(CanisterRef::store_key)
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-}
 
 impl Deref for CanisterRefs {
     type Target = [CanisterRef];
@@ -394,7 +383,7 @@ fn normalize_project_path(project: &str, reference: &str) -> Result<String, Pars
     Ok(segments.join("/"))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FieldPath {
     pub(crate) arg_index: usize,
     pub(crate) fields: Vec<String>,
@@ -456,6 +445,11 @@ pub(crate) enum ParseCustomizeVariableError {
 
 #[derive(Debug, Snafu)]
 pub(crate) enum ParseCustomizeTargetError {
+    // Reported as the path error itself: its message already says which path it
+    // is and what is wrong with it, and serde adds where in the file it sits.
+    #[snafu(transparent)]
+    FieldPath { source: ParseFieldPathError },
+
     #[snafu(display(
         "a target writes an init argument field or an environment variable, not both — \
          give it either `field_path` or `env`"
@@ -549,25 +543,21 @@ pub enum SubstituteError {
     },
 }
 
-/// Everything that can stop the questions from being settled on, before any of
-/// them is asked.
+/// Everything about the file that is wrong on its own terms, found without
+/// knowing what is being deployed.
+///
+/// What a file says about canisters that do not exist is
+/// [`UnknownCanisterError`]'s; what cannot be deserialized at all never becomes
+/// a [`CustomizeManifest`] in the first place.
 #[derive(Debug, Snafu)]
-pub enum PlanCustomizationsError {
-    #[snafu(display(
-        "invalid field_path for variable {variable:?} at canister(s) {canisters:?} in {path}"
-    ))]
-    FieldPath {
-        source: ParseFieldPathError,
-        variable: String,
-        canisters: String,
-        path: PathBuf,
-    },
+pub enum ValidateCustomizationsError {
     #[snafu(display("invalid `type` for variable {variable:?} in {path}"))]
     CandidType {
         source: ParseCandidTypeError,
         variable: String,
         path: PathBuf,
     },
+
     #[snafu(display(
         "variable {variable:?} writes an environment variable, whose value is text, but its \
          type {type_str:?} has no spelling as text (referenced from {path})"
@@ -577,6 +567,18 @@ pub enum PlanCustomizationsError {
         type_str: String,
         path: PathBuf,
     },
+}
+
+/// Everything that can stop the questions from being settled on, before any of
+/// them is asked.
+#[derive(Debug, Snafu)]
+pub enum PlanCustomizationsError {
+    // Everything about the file alone, which `plan_customizations` checks over
+    // the whole of it before settling on any question — including the variables
+    // this deploy has no canister for, since a malformed file is malformed
+    // whoever is deploying.
+    #[snafu(transparent)]
+    Validate { source: ValidateCustomizationsError },
     #[snafu(display("failed to parse init_args for canister {canister:?} in {path}"))]
     ParseInitArgs {
         #[snafu(source(from(candid_parser::Error, Box::new)))]
@@ -671,6 +673,57 @@ pub fn validate_canister_refs(
         }
     }
     Ok(())
+}
+
+/// Everything about the file that can be checked without knowing what is being
+/// deployed: that every variable's `type` is a Candid type, and that one written
+/// into an environment variable has a spelling as text.
+///
+/// The rest of the file's own validity is settled before this: the YAML shape, a
+/// target naming one destination rather than two, a field path that parses, a
+/// name unique in the file and a destination written by only one variable are
+/// all checked as the file is deserialized, so a [`CustomizeManifest`] that
+/// exists has already passed them.
+///
+/// Separate from [`plan_customizations`] because `icp project bundle` has no
+/// deploy to plan: it archives the file for someone else to answer later, and
+/// has to reject what that person could not be asked.
+pub fn validate_customizations(
+    manifest: &CustomizeManifest,
+    customize_path: &Path,
+) -> Result<(), ValidateCustomizationsError> {
+    for variable in &manifest.variables {
+        variable_type(variable, customize_path)?;
+    }
+    Ok(())
+}
+
+/// The Candid type one variable is asked at, checked against where its answer
+/// goes.
+fn variable_type(
+    variable: &CustomizeVariable,
+    customize_path: &Path,
+) -> Result<(TypeEnv, Type), ValidateCustomizationsError> {
+    let (type_env, ty) =
+        parse_contextfree_candid_type_string(&variable.candid_type).context(CandidTypeSnafu {
+            variable: &variable.name,
+            path: customize_path,
+        })?;
+
+    let writes_env_var = variable
+        .targets
+        .iter()
+        .any(|target| matches!(target.destination, Destination::EnvVar { .. }));
+    if writes_env_var && !is_env_renderable(&type_env, &ty) {
+        return EnvVarTypeSnafu {
+            variable: &variable.name,
+            type_str: &variable.candid_type,
+            path: customize_path,
+        }
+        .fail();
+    }
+
+    Ok((type_env, ty))
 }
 
 /// Warn about a customizations file belonging to a member project, whose
@@ -1210,11 +1263,13 @@ pub fn plan_customizations(
     let mut skipped_for_args: BTreeSet<String> = BTreeSet::new();
 
     for variable in &manifest.variables {
+        // Before the scope filtering, and for every variable rather than only
+        // the ones this deploy would ask about: what is wrong with the file is
+        // wrong whoever is deploying, and saying so only when the right subset
+        // is deployed would leave it to be found by someone else.
+        let (type_env, ty) = variable_type(variable, customize_path)?;
+
         let mut planned: Vec<PlannedTarget> = Vec::new();
-        // Only of the targets that survive the filtering below: a variable whose
-        // one environment-variable target is out of scope is not asked at all,
-        // so its type never has to be writable as text.
-        let mut writes_env_var = false;
 
         for target in &variable.targets {
             // Nothing written into the init args would survive `--args`, which
@@ -1242,21 +1297,14 @@ pub fn plan_customizations(
                 continue;
             }
 
+            // Nothing left to parse: a field path and an environment variable
+            // name are both settled as the file is read, and the type is the
+            // variable's.
             let destination = match &target.destination {
-                Destination::InitArgField { field_path } => {
-                    let field_path = parse_field_path(field_path).context(FieldPathSnafu {
-                        variable: &variable.name,
-                        canisters: target.canister.joined(),
-                        path: customize_path,
-                    })?;
-                    PlannedDestination::InitArgField { field_path }
-                }
-                // Nothing left to parse: the name is validated as the file is
-                // read, and the type is the variable's.
-                Destination::EnvVar { name } => {
-                    writes_env_var = true;
-                    PlannedDestination::EnvVar { name: name.clone() }
-                }
+                Destination::InitArgField { field_path } => PlannedDestination::InitArgField {
+                    field_path: field_path.clone(),
+                },
+                Destination::EnvVar { name } => PlannedDestination::EnvVar { name: name.clone() },
             };
 
             planned.extend(canisters.into_iter().map(|canister| PlannedTarget {
@@ -1268,22 +1316,6 @@ pub fn plan_customizations(
         // Nowhere left to write the answer, so do not ask for it.
         if planned.is_empty() {
             continue;
-        }
-
-        let (type_env, ty) = parse_contextfree_candid_type_string(&variable.candid_type).context(
-            CandidTypeSnafu {
-                variable: &variable.name,
-                path: customize_path,
-            },
-        )?;
-
-        if writes_env_var && !is_env_renderable(&type_env, &ty) {
-            return EnvVarTypeSnafu {
-                variable: &variable.name,
-                type_str: &variable.candid_type,
-                path: customize_path,
-            }
-            .fail();
         }
 
         prompts.push(CustomizePrompt {
@@ -1429,6 +1461,12 @@ mod tests {
 
     const PROJECT_DIR: &str = "/project";
 
+    /// A field path the file would have had to parse for the manifest to exist
+    /// at all, so the tests that build one by hand can take it as read.
+    fn field_path_of(text: &str) -> FieldPath {
+        parse_field_path(text).expect("field path should parse")
+    }
+
     fn cref(reference: &str) -> CanisterRef {
         CanisterRef::parse(reference).expect("reference should parse")
     }
@@ -1462,7 +1500,7 @@ mod tests {
                 .map(|(references, field_path)| CustomizeTarget {
                     canister: crefs(references),
                     destination: Destination::InitArgField {
-                        field_path: (*field_path).to_string(),
+                        field_path: field_path_of(field_path),
                     },
                 })
                 .collect(),
@@ -1992,7 +2030,7 @@ variables:
                 CustomizeTarget {
                     canister: crefs(&["backend"]),
                     destination: Destination::InitArgField {
-                        field_path: ".endpoint".to_string(),
+                        field_path: field_path_of(".endpoint"),
                     },
                 },
                 CustomizeTarget {
@@ -2312,7 +2350,7 @@ variables:
                 CustomizeTarget {
                     canister: crefs(&["backend"]),
                     destination: Destination::InitArgField {
-                        field_path: ".endpoint".to_string(),
+                        field_path: field_path_of(".endpoint"),
                     },
                 },
                 CustomizeTarget {
@@ -2639,6 +2677,130 @@ variables:
         assert!(err.to_string().contains("twice"), "got: {err}");
     }
 
+    /// A field path that does not parse makes the file invalid, not a question
+    /// that is asked and then fails to be applied — and it is rejected as the
+    /// file is read, so nothing downstream has to carry a half-parsed path.
+    #[test]
+    fn parse_rejects_an_unparseable_field_path() {
+        for (path, expected) in [
+            ("0.", "no field name after it"),
+            (".a..b", "no field name after it"),
+            ("", "field path is empty"),
+            ("supply", "must start with an arg index"),
+        ] {
+            let yaml = format!(
+                "variables:\n  - name: v\n    description: d\n    type: nat64\n    \
+                 targets:\n      - canister: frontend\n        field_path: {path:?}\n",
+            );
+            let err = serde_yaml::from_str::<CustomizeManifest>(&yaml).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains(expected), "for {path:?}, got: {msg}");
+        }
+    }
+
+    /// With the path rejected as the file is read, a file that is wrong in two
+    /// ways at once reports the path rather than reaching the destination
+    /// comparison with half of one.
+    #[test]
+    fn parse_reports_the_bad_field_path_of_a_file_that_also_collides() {
+        let err = serde_yaml::from_str::<CustomizeManifest>(
+            r#"
+variables:
+  - name: supply
+    description: d
+    type: nat64
+    targets:
+      - canister: frontend
+        field_path: ".supply"
+  - name: initial_supply
+    description: d
+    type: nat64
+    targets:
+      - canister: frontend
+        field_path: "0.supply."
+"#,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("no field name after it"),
+            "got: {err}"
+        );
+    }
+
+    /// `icp project bundle` has no deploy to plan, so what it can reject is what
+    /// the file gets wrong on its own terms.
+    #[test]
+    fn validate_rejects_a_type_that_is_not_candid() {
+        let manifest = manifest_of(vec![field_variable(
+            "supply",
+            &[(&["frontend"], ".supply")],
+            "nat64 }{",
+        )]);
+        let err = validate_customizations(&manifest, Path::new(CUSTOMIZE_FILE)).unwrap_err();
+        assert!(matches!(
+            err,
+            ValidateCustomizationsError::CandidType { .. }
+        ));
+        let msg = err.to_string();
+        assert!(msg.contains("\"supply\""), "got: {msg}");
+        assert!(msg.contains(CUSTOMIZE_FILE), "got: {msg}");
+    }
+
+    #[test]
+    fn validate_rejects_a_composite_type_written_to_an_env_var() {
+        let manifest = manifest_of(vec![CustomizeVariable {
+            name: "limits".to_string(),
+            description: "desc".to_string(),
+            candid_type: "record { soft : nat }".to_string(),
+            targets: vec![CustomizeTarget {
+                canister: crefs(&["frontend"]),
+                destination: Destination::EnvVar {
+                    name: "LIMITS".to_string(),
+                },
+            }],
+        }]);
+        let err = validate_customizations(&manifest, Path::new(CUSTOMIZE_FILE)).unwrap_err();
+        assert!(matches!(
+            err,
+            ValidateCustomizationsError::EnvVarType { .. }
+        ));
+    }
+
+    #[test]
+    fn validate_accepts_a_file_whose_variables_are_all_well_formed() {
+        let manifest = manifest_of(vec![
+            field_variable("supply", &[(&["frontend"], ".supply")], "nat64"),
+            env_variable_for("endpoint", "frontend", "API_ENDPOINT"),
+        ]);
+        validate_customizations(&manifest, Path::new(CUSTOMIZE_FILE)).expect("file is valid");
+    }
+
+    /// A deploy that reaches only some of the workspace still rejects a variable
+    /// it would never ask about: the file is wrong whoever is deploying, and
+    /// saying so only for the right subset would leave it to be found by
+    /// somebody else.
+    #[test]
+    fn plan_rejects_a_bad_type_on_a_variable_it_would_not_ask_about() {
+        let manifest = manifest_of(vec![field_variable(
+            "supply",
+            &[(&["out-of-scope"], ".supply")],
+            "nat64 }{",
+        )]);
+        let err = plan_customizations(
+            &manifest,
+            &["frontend".to_string()],
+            InitArgsSource::Manifest(&HashMap::new()),
+            Path::new(CUSTOMIZE_FILE),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            PlanCustomizationsError::Validate {
+                source: ValidateCustomizationsError::CandidType { .. }
+            }
+        ));
+    }
+
     /// A variable written to an environment variable has to have a spelling as
     /// text. A composite does not, and is rejected before the question is asked
     /// rather than filling the variable with Candid source.
@@ -2662,7 +2824,12 @@ variables:
             Path::new(CUSTOMIZE_FILE),
         )
         .unwrap_err();
-        assert!(matches!(err, PlanCustomizationsError::EnvVarType { .. }));
+        assert!(matches!(
+            err,
+            PlanCustomizationsError::Validate {
+                source: ValidateCustomizationsError::EnvVarType { .. }
+            }
+        ));
         let msg = err.to_string();
         assert!(msg.contains("\"limits\""), "got: {msg}");
     }

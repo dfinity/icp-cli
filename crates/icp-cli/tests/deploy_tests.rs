@@ -377,11 +377,13 @@ async fn deploy_rejects_unknown_customize_canister() {
     write_string(
         &project_dir.join("icp_customize.yaml"),
         indoc! {r#"
-            options:
-              - canister: services/open_crm:backend
-                field_path: ".admin"
-                candid_type: "principal"
+            variables:
+              - name: admin
                 description: "Administrator"
+                type: "principal"
+                targets:
+                  - canister: services/open_crm:backend
+                    field_path: ".admin"
         "#},
     )
     .expect("failed to write customize manifest");
@@ -470,11 +472,13 @@ async fn deploy_without_customize_flag_uses_manifest_init_args() {
     write_string(
         &project_dir.join("icp_customize.yaml"),
         indoc! {r#"
-            options:
-              - canister: my-canister
-                field_path: "0"
-                candid_type: "opt nat8"
+            variables:
+              - name: initial_value
                 description: "Initial value"
+                type: "opt nat8"
+                targets:
+                  - canister: my-canister
+                    field_path: "0"
         "#},
     )
     .expect("failed to write customize manifest");
@@ -514,7 +518,7 @@ async fn deploy_without_customize_flag_uses_manifest_init_args() {
 /// answered here, so reaching one would fail it.
 #[cfg(unix)] // moc
 #[tokio::test]
-async fn deploy_customize_skips_init_arg_options_when_args_are_given() {
+async fn deploy_customize_skips_init_arg_targets_when_args_are_given() {
     let ctx = TestContext::new();
     let project_dir = ctx.create_project_dir("icp");
 
@@ -538,11 +542,13 @@ async fn deploy_customize_skips_init_arg_options_when_args_are_given() {
     write_string(
         &project_dir.join("icp_customize.yaml"),
         indoc! {r#"
-            options:
-              - canister: my-canister
-                field_path: "0"
-                candid_type: "opt nat8"
+            variables:
+              - name: initial_value
                 description: "Initial value"
+                type: "opt nat8"
+                targets:
+                  - canister: my-canister
+                    field_path: "0"
         "#},
     )
     .expect("failed to write customize manifest");
@@ -617,10 +623,12 @@ async fn deploy_customize_prompts_for_an_undeclared_environment_variable() {
     write_string(
         &project_dir.join("icp_customize.yaml"),
         indoc! {r#"
-            options:
-              - canister: my-canister
-                env: API_ENDPOINT
+            variables:
+              - name: api_endpoint
                 description: "Upstream API base URL"
+                targets:
+                  - canister: my-canister
+                    env: API_ENDPOINT
         "#},
     )
     .expect("failed to write customize manifest");
@@ -641,6 +649,76 @@ async fn deploy_customize_prompts_for_an_undeclared_environment_variable() {
             contains("Upstream API base URL")
                 .and(contains("environment variable \"API_ENDPOINT\""))
                 .and(contains("my-canister")),
+        );
+}
+
+/// One variable written into places of different kinds, across two canisters:
+/// an init argument field of one and an environment variable of the other. It
+/// is asked once, so the question has to carry every destination with it — which
+/// the failure to read an answer is what shows, there being no terminal here to
+/// answer it.
+#[cfg(unix)] // moc
+#[tokio::test]
+async fn deploy_customize_asks_once_for_a_variable_written_to_several_places() {
+    let ctx = TestContext::new();
+    let project_dir = ctx.create_project_dir("icp");
+    let wasm = ctx.make_asset("example_icp_mo.wasm");
+
+    ctx.copy_asset_dir("echo_init_arg_canister", &project_dir);
+
+    let pm = formatdoc! {r#"
+        canisters:
+          - name: backend
+            init_args: "(opt (7 : nat8))"
+            recipe:
+              type: "@dfinity/motoko@v4.0.0"
+              configuration:
+                main: main.mo
+                args: ""
+          - name: frontend
+            build:
+              steps:
+                - type: script
+                  command: cp '{wasm}' "$ICP_WASM_OUTPUT_PATH"
+
+        {NETWORK_RANDOM_PORT}
+        {ENVIRONMENT_RANDOM_PORT}
+    "#};
+    write_string(&project_dir.join("icp.yaml"), &pm).expect("failed to write project manifest");
+
+    write_string(
+        &project_dir.join("icp_customize.yaml"),
+        indoc! {r#"
+            variables:
+              - name: initial_value
+                description: "Initial value"
+                type: "nat8"
+                targets:
+                  - canister: backend
+                    field_path: "0"
+                  - canister: frontend
+                    env: INITIAL_VALUE
+        "#},
+    )
+    .expect("failed to write customize manifest");
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "deploy",
+            "--customize",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .failure()
+        .stderr(
+            contains("Initial value")
+                .and(contains("\"initial_value\""))
+                .and(contains("field path \"0\" of canister \"backend\""))
+                .and(contains(
+                    "environment variable \"INITIAL_VALUE\" of canister \"frontend\"",
+                )),
         );
 }
 

@@ -586,7 +586,7 @@ pub async fn create_bundle(
     let app_manifest = prepare_app_manifest(files, project_dir, &canonical_project_dir).await?;
 
     // A workspace declares its customizations once, in the root project's file,
-    // whose options address a member's canister by store key. Both the file and
+    // whose targets address a member's canister by store key. Both the file and
     // the store keys land in the archive unchanged — an instance sits at its
     // workspace-relative directory — so the bundle's prompts resolve after
     // extraction exactly as they do here. Check them now rather than leaving a

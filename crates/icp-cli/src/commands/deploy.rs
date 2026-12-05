@@ -86,9 +86,10 @@ pub(crate) struct DeployArgs {
     #[arg(long, short)]
     pub(crate) yes: bool,
 
-    /// Prompt for the init argument fields and environment variables the
-    /// project's `icp_customize.yaml` declares, instead of deploying with the
-    /// manifest's values as written.
+    /// Prompt for each variable the project's `icp_customize.yaml` declares and
+    /// write the answers into the init argument fields and environment
+    /// variables it names, instead of deploying with the manifest's values as
+    /// written.
     ///
     /// Hidden until customization files are finished: the file format is still
     /// moving, so nothing outside this repo should be written against it yet.
@@ -239,12 +240,12 @@ pub(crate) async fn exec(ctx: &Context, args: &DeployArgs) -> Result<(), anyhow:
     Ok(())
 }
 
-/// Ask for every option the project's `icp_customize.yaml` declares, and return
-/// the answers for the deploy to apply.
+/// Ask for every variable the project's `icp_customize.yaml` declares, and
+/// return the answers for the deploy to apply.
 ///
-/// A workspace declares its customizations once, in the root project's file:
-/// options address a member's canister through its store key, so the file is
-/// read from the workspace root even for a member-scoped deploy, and options
+/// A workspace declares its customizations once, in the root project's file: a
+/// target addresses a member's canister through its store key, so the file is
+/// read from the workspace root even for a member-scoped deploy, and targets
 /// outside this deploy's scope are dropped as the questions are settled on.
 async fn resolve_customizations(
     ctx: &Context,
@@ -258,7 +259,7 @@ async fn resolve_customizations(
     let workspace_canisters: Vec<&str> = project.canisters.keys().map(String::as_str).collect();
     // Independent of whether the root declares customizations of its own: a
     // vendored member's file goes unread either way, and a root with no file is
-    // exactly the case where its options would vanish unnoticed.
+    // exactly the case where its variables would vanish unnoticed.
     customize::warn_unread_member_customize_files(files, &project.dir, &workspace_canisters).await;
 
     let manifest = customize::load_customize_manifest(files, &project.dir)
@@ -275,7 +276,7 @@ async fn resolve_customizations(
         })?;
 
     // Validate against the whole workspace, not just this deploy's canisters: a
-    // mistyped project path must not pass as an option for something else's
+    // mistyped project path must not pass as a target for something else's
     // canister.
     customize::validate_canister_refs(&manifest, &workspace_canisters, &customize_path)
         .map_err(|e| anyhow!(e))?;
@@ -299,12 +300,12 @@ async fn resolve_customizations(
     let plan = customize::plan_customizations(&manifest, cnames, init_args, &customize_path)
         .map_err(|e| anyhow!(e))?;
 
-    // One question per option, in the order the file lists them. An option
-    // naming several canisters is asked once and its answer applied to each, so
-    // the questions cannot be grouped by canister — the file's order is the
-    // author's to arrange.
+    // One question per variable, in the order the file lists them. A variable
+    // is asked once however many places it is written to, so the questions
+    // cannot be grouped by canister — the file's order is the author's to
+    // arrange.
     plan.resolve(|prompt| {
-        eprintln!("[{}] {}", prompt.canisters, prompt.description);
+        eprintln!("[{}] {}", prompt.name, prompt.description);
         let context = assist::Context::new(prompt.type_env.clone());
         let answered = assist::input_args(&context, std::slice::from_ref(&prompt.ty))?;
         Ok(answered

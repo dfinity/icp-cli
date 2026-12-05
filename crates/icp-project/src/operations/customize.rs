@@ -21,94 +21,241 @@ use crate::prelude::*;
 pub const CUSTOMIZE_FILE: &str = "icp_customize.yaml";
 
 #[derive(Debug, Deserialize)]
+#[serde(try_from = "CustomizeManifestRepr")]
 pub struct CustomizeManifest {
-    pub(crate) options: Vec<CustomizeOption>,
+    pub(crate) variables: Vec<CustomizeVariable>,
 }
 
-/// One user-configurable setting: what to ask about, which canisters it belongs
-/// to, and where the answer goes.
-#[derive(Debug, Deserialize)]
-#[serde(try_from = "CustomizeOptionRepr")]
-pub(crate) struct CustomizeOption {
-    pub(crate) canister: CanisterRefs,
-    pub(crate) description: String,
-    pub(crate) target: CustomizeTarget,
-}
-
-/// What an option's answer configures. Each option addresses one or the other.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum CustomizeTarget {
-    /// A field of the init args the canister is installed with, addressed by
-    /// `field_path` and asked for at `candid_type`.
-    InitArgField {
-        field_path: String,
-        candid_type: String,
-    },
-    /// One of the canister's environment variables. A variable's value is text,
-    /// so there is no type to declare, and the variable need not be among the
-    /// canister's manifest settings — the answer is laid over them either way.
-    EnvVar { name: String },
-}
-
-/// A [`CustomizeOption`] as the file spells it, with both targets' fields flat
-/// and optional. Written this way rather than as an untagged enum, which rejects
-/// a half-written option as "did not match any variant" — saying nothing about
-/// which half is missing.
+/// The manifest as the file spells it. What [`TryFrom`] checks over it is what
+/// needs the whole file in hand: a name is unique only against the other
+/// variables, and a destination is written by at most one of them.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CustomizeOptionRepr {
-    canister: CanisterRefs,
-    description: String,
-    field_path: Option<String>,
-    candid_type: Option<String>,
-    env: Option<String>,
+struct CustomizeManifestRepr {
+    variables: Vec<CustomizeVariable>,
 }
 
-impl TryFrom<CustomizeOptionRepr> for CustomizeOption {
-    type Error = ParseCustomizeOptionError;
+impl TryFrom<CustomizeManifestRepr> for CustomizeManifest {
+    type Error = ParseCustomizeManifestError;
 
-    fn try_from(repr: CustomizeOptionRepr) -> Result<Self, Self::Error> {
-        let CustomizeOptionRepr {
-            canister,
-            description,
-            field_path,
-            candid_type,
-            env,
-        } = repr;
-        let target = match (field_path, candid_type, env) {
-            (Some(field_path), Some(candid_type), None) => CustomizeTarget::InitArgField {
-                field_path,
-                candid_type,
-            },
-            (None, None, Some(name)) if name.is_empty() => {
-                return Err(ParseCustomizeOptionError::EmptyEnvVarName);
+    fn try_from(repr: CustomizeManifestRepr) -> Result<Self, Self::Error> {
+        {
+            let mut names: HashSet<&str> = HashSet::new();
+            for variable in &repr.variables {
+                if !names.insert(variable.name.as_str()) {
+                    return DuplicateNameSnafu {
+                        name: &variable.name,
+                    }
+                    .fail();
+                }
             }
-            // `env: KEY=value` is the shape of a shell assignment, not of a name.
-            (None, None, Some(name)) if name.contains('=') => {
-                return EnvVarNameHasEqualsSnafu { name }.fail();
-            }
-            (None, None, Some(name)) => CustomizeTarget::EnvVar { name },
-            (_, _, Some(_)) => return Err(ParseCustomizeOptionError::MixedTarget),
-            (Some(_), None, None) => return Err(ParseCustomizeOptionError::MissingCandidType),
-            (None, Some(_), None) => return Err(ParseCustomizeOptionError::MissingFieldPath),
-            (None, None, None) => return Err(ParseCustomizeOptionError::NoTarget),
-        };
+            check_destinations_are_unique(&repr.variables)?;
+        }
         Ok(Self {
-            canister,
-            description,
-            target,
+            variables: repr.variables,
         })
     }
 }
 
-/// The canisters one option applies to: written as a single reference, or as a
-/// list to ask for the field once and give every canister in it the same answer.
-/// Never empty — an option applying to nothing would prompt for nothing.
+/// How two targets are compared for addressing the same place.
+///
+/// Field paths are compared parsed, so `.supply` and `0.supply` are recognised
+/// as the one destination they are. A path that does not parse is left out
+/// here, for [`plan_customizations`] to report as the malformed path it is.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum DestinationKey {
+    InitArgField {
+        arg_index: usize,
+        fields: Vec<String>,
+    },
+    EnvVar {
+        name: String,
+    },
+}
+
+/// Reject a place two variables would both write, where whichever was asked
+/// last would silently win. One variable fans out across the workspace, so this
+/// is easy to do by accident between two of them that look unrelated.
+fn check_destinations_are_unique(
+    variables: &[CustomizeVariable],
+) -> Result<(), ParseCustomizeManifestError> {
+    let mut seen: HashMap<(String, DestinationKey), &str> = HashMap::new();
+    for variable in variables {
+        for target in &variable.targets {
+            let key = match &target.destination {
+                Destination::EnvVar { name } => DestinationKey::EnvVar { name: name.clone() },
+                Destination::InitArgField { field_path } => match parse_field_path(field_path) {
+                    Ok(parsed) => DestinationKey::InitArgField {
+                        arg_index: parsed.arg_index,
+                        fields: parsed.fields,
+                    },
+                    Err(_) => continue,
+                },
+            };
+            for reference in target.canister.iter() {
+                let canister = reference.store_key();
+                let Some(first) = seen.insert((canister.clone(), key.clone()), &variable.name)
+                else {
+                    continue;
+                };
+                let destination = target.destination.describe();
+                return match first == variable.name {
+                    true => RepeatedDestinationSnafu {
+                        name: &variable.name,
+                        canister,
+                        destination,
+                    }
+                    .fail(),
+                    false => DuplicateDestinationSnafu {
+                        canister,
+                        destination,
+                        first,
+                        second: &variable.name,
+                    }
+                    .fail(),
+                };
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One user-configurable value: what to ask about, what type the answer is, and
+/// every place across the workspace it is written to.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "CustomizeVariableRepr")]
+pub(crate) struct CustomizeVariable {
+    /// Unique within the file. Labels the variable's prompt and names it in
+    /// every message about it; nothing addresses it from outside the file yet.
+    pub(crate) name: String,
+    pub(crate) description: String,
+    /// The Candid type the answer is a value of, shared by every target: the
+    /// question is asked once, so there is one type it can be asked at.
+    /// Defaults to `text`, which is what a variable written only into
+    /// environment variables wants.
+    pub(crate) candid_type: String,
+    /// Never empty — a variable written nowhere would prompt for nothing.
+    pub(crate) targets: Vec<CustomizeTarget>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CustomizeVariableRepr {
+    name: String,
+    description: String,
+    #[serde(rename = "type", default = "default_candid_type")]
+    candid_type: String,
+    targets: Vec<CustomizeTarget>,
+}
+
+fn default_candid_type() -> String {
+    "text".to_string()
+}
+
+impl TryFrom<CustomizeVariableRepr> for CustomizeVariable {
+    type Error = ParseCustomizeVariableError;
+
+    fn try_from(repr: CustomizeVariableRepr) -> Result<Self, Self::Error> {
+        let CustomizeVariableRepr {
+            name,
+            description,
+            candid_type,
+            targets,
+        } = repr;
+        if name.is_empty() {
+            return Err(ParseCustomizeVariableError::EmptyName);
+        }
+        if targets.is_empty() {
+            return EmptyTargetsSnafu { name }.fail();
+        }
+        Ok(Self {
+            name,
+            description,
+            candid_type,
+            targets,
+        })
+    }
+}
+
+/// One place a variable's answer is written: which canisters, and what in them.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "CustomizeTargetRepr")]
+pub(crate) struct CustomizeTarget {
+    pub(crate) canister: CanisterRefs,
+    pub(crate) destination: Destination,
+}
+
+/// What a target writes. Each addresses one or the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Destination {
+    /// A field of the init args the canister is installed with. The type it is
+    /// asked at is the variable's, shared with that variable's other targets.
+    InitArgField { field_path: String },
+    /// One of the canister's environment variables. The variable need not be
+    /// among the canister's manifest settings — the answer is laid over them
+    /// either way.
+    EnvVar { name: String },
+}
+
+impl Destination {
+    /// How the place is named in messages about it.
+    fn describe(&self) -> String {
+        match self {
+            Self::InitArgField { field_path } => format!("field path {field_path:?}"),
+            Self::EnvVar { name } => format!("environment variable {name:?}"),
+        }
+    }
+}
+
+/// A [`CustomizeTarget`] as the file spells it, with both destinations' fields
+/// flat and optional. Written this way rather than as an untagged enum, which
+/// rejects a half-written target as "did not match any variant" — saying nothing
+/// about which half is missing.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CustomizeTargetRepr {
+    canister: CanisterRefs,
+    field_path: Option<String>,
+    env: Option<String>,
+}
+
+impl TryFrom<CustomizeTargetRepr> for CustomizeTarget {
+    type Error = ParseCustomizeTargetError;
+
+    fn try_from(repr: CustomizeTargetRepr) -> Result<Self, Self::Error> {
+        let CustomizeTargetRepr {
+            canister,
+            field_path,
+            env,
+        } = repr;
+        let destination = match (field_path, env) {
+            (Some(field_path), None) => Destination::InitArgField { field_path },
+            (None, Some(name)) if name.is_empty() => {
+                return Err(ParseCustomizeTargetError::EmptyEnvVarName);
+            }
+            // `env: KEY=value` is the shape of a shell assignment, not of a name.
+            (None, Some(name)) if name.contains('=') => {
+                return EnvVarNameHasEqualsSnafu { name }.fail();
+            }
+            (None, Some(name)) => Destination::EnvVar { name },
+            (Some(_), Some(_)) => return Err(ParseCustomizeTargetError::MixedDestination),
+            (None, None) => return Err(ParseCustomizeTargetError::NoDestination),
+        };
+        Ok(Self {
+            canister,
+            destination,
+        })
+    }
+}
+
+/// The canisters one target writes: a single reference, or a list to give every
+/// canister in it the same answer at the same place. Never empty — a target
+/// writing nothing would be a place the variable does not reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CanisterRefs(Vec<CanisterRef>);
 
 impl CanisterRefs {
-    /// The references as one string, naming the option as a whole. Which of
+    /// The references as one string, naming the target as a whole. Which of
     /// several canisters a failure belongs to is reported separately.
     fn joined(&self) -> String {
         self.0
@@ -247,7 +394,7 @@ fn normalize_project_path(project: &str, reference: &str) -> Result<String, Pars
     Ok(segments.join("/"))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct FieldPath {
     pub(crate) arg_index: usize,
     pub(crate) fields: Vec<String>,
@@ -272,31 +419,61 @@ pub enum LoadCustomizeManifestError {
 }
 
 #[derive(Debug, Snafu)]
-pub(crate) enum ParseCustomizeOptionError {
-    #[snafu(display(
-        "an option customizes an init argument field or an environment variable, not both — \
-         give it either `field_path` and `candid_type`, or `env`"
-    ))]
-    MixedTarget,
-
-    #[snafu(display("option has a `field_path` but no `candid_type` to prompt for it at"))]
-    MissingCandidType,
-
-    #[snafu(display("option has a `candid_type` but no `field_path` to substitute it into"))]
-    MissingFieldPath,
+pub(crate) enum ParseCustomizeManifestError {
+    #[snafu(display("two variables are both named {name:?}; each name is unique in the file"))]
+    DuplicateName { name: String },
 
     #[snafu(display(
-        "option customizes nothing — give it `field_path` and `candid_type` to set a field \
-         of the init args, or `env` to set an environment variable"
+        "{destination} of canister {canister:?} is set by variable {first:?} and again by \
+         variable {second:?}; whichever was asked last would be the one that took effect"
     ))]
-    NoTarget,
+    DuplicateDestination {
+        canister: String,
+        destination: String,
+        first: String,
+        second: String,
+    },
+
+    #[snafu(display("variable {name:?} sets {destination} of canister {canister:?} twice"))]
+    RepeatedDestination {
+        name: String,
+        canister: String,
+        destination: String,
+    },
+}
+
+#[derive(Debug, Snafu)]
+pub(crate) enum ParseCustomizeVariableError {
+    #[snafu(display("variable has an empty `name`; each one is named uniquely in the file"))]
+    EmptyName,
+
+    #[snafu(display(
+        "variable {name:?} has an empty `targets`; a variable is written somewhere, or \
+         there is nothing to ask for"
+    ))]
+    EmptyTargets { name: String },
+}
+
+#[derive(Debug, Snafu)]
+pub(crate) enum ParseCustomizeTargetError {
+    #[snafu(display(
+        "a target writes an init argument field or an environment variable, not both — \
+         give it either `field_path` or `env`"
+    ))]
+    MixedDestination,
+
+    #[snafu(display(
+        "target writes nothing — give it `field_path` to set a field of the canister's init \
+         args, or `env` to set one of its environment variables"
+    ))]
+    NoDestination,
 
     #[snafu(display("`env` names no environment variable"))]
     EmptyEnvVarName,
 
     #[snafu(display(
         "environment variable name {name:?} contains '='; `env` takes the name alone, \
-         and the value is what the option prompts for"
+         and the value is what the variable prompts for"
     ))]
     EnvVarNameHasEquals { name: String },
 }
@@ -376,19 +553,28 @@ pub enum SubstituteError {
 /// them is asked.
 #[derive(Debug, Snafu)]
 pub enum PlanCustomizationsError {
-    #[snafu(display("invalid field_path for canister(s) {canisters:?} in {path}"))]
+    #[snafu(display(
+        "invalid field_path for variable {variable:?} at canister(s) {canisters:?} in {path}"
+    ))]
     FieldPath {
         source: ParseFieldPathError,
+        variable: String,
         canisters: String,
         path: PathBuf,
     },
-    #[snafu(display(
-        "invalid candid_type for canister(s) {canisters:?} at {field_path:?} in {path}"
-    ))]
+    #[snafu(display("invalid `type` for variable {variable:?} in {path}"))]
     CandidType {
         source: ParseCandidTypeError,
-        canisters: String,
-        field_path: String,
+        variable: String,
+        path: PathBuf,
+    },
+    #[snafu(display(
+        "variable {variable:?} writes an environment variable, whose value is text, but its \
+         type {type_str:?} has no spelling as text (referenced from {path})"
+    ))]
+    EnvVarType {
+        variable: String,
+        type_str: String,
         path: PathBuf,
     },
     #[snafu(display("failed to parse init_args for canister {canister:?} in {path}"))]
@@ -409,21 +595,29 @@ pub enum PlanCustomizationsError {
 /// are settled.
 #[derive(Debug, Snafu)]
 pub enum ResolveCustomizationsError {
+    // Which places the question was for is what locates it in the file, and a
+    // variable can be written to several.
     #[snafu(display(
-        "interactive prompt failed for canister(s) {canisters:?} at {target} (from {path})"
+        "interactive prompt failed for variable {variable:?}, which sets {targets} (from {path})"
     ))]
     Prompt {
         #[snafu(source(from(candid_parser::Error, Box::new)))]
         source: Box<candid_parser::Error>,
-        canisters: String,
-        target: String,
+        variable: String,
+        targets: String,
         path: PathBuf,
     },
-    // One option can apply its answer to several canisters, so which canister
-    // rejected the value is not implied by the option alone.
-    #[snafu(display("cannot apply the value for {field_path:?} to canister {canister:?}"))]
+    // One variable writes several places, so which canister rejected the value
+    // is not implied by the variable alone.
+    #[snafu(display(
+        "cannot apply variable {variable:?} to field path {field_path:?} of canister {canister:?}"
+    ))]
     Substitute {
-        source: SubstituteError,
+        // Boxed to keep the error small: a variable, a canister and a field path
+        // sit alongside it, and every operation returning this pays for its size.
+        #[snafu(source(from(SubstituteError, Box::new)))]
+        source: Box<SubstituteError>,
+        variable: String,
         canister: String,
         field_path: String,
     },
@@ -448,7 +642,7 @@ pub async fn load_customize_manifest(
     Ok(Some(manifest))
 }
 
-/// Check every option against the canisters the workspace actually declares.
+/// Check every target against the canisters the workspace actually declares.
 ///
 /// Without this, a misspelled project path is indistinguishable from a canister
 /// that simply isn't part of the current deploy, and
@@ -460,29 +654,32 @@ pub fn validate_canister_refs(
     customize_path: &Path,
 ) -> Result<(), UnknownCanisterError> {
     let known: BTreeSet<&str> = workspace_canisters.iter().copied().collect();
-    for opt in &manifest.options {
-        for reference in opt.canister.iter() {
-            let store_key = reference.store_key();
-            if !known.contains(store_key.as_str()) {
-                return UnknownCanisterSnafu {
-                    reference: store_key,
-                    known: known.iter().copied().collect::<Vec<_>>().join(", "),
-                    path: customize_path,
-                }
-                .fail();
+    let references = manifest
+        .variables
+        .iter()
+        .flat_map(|variable| &variable.targets)
+        .flat_map(|target| target.canister.iter());
+    for reference in references {
+        let store_key = reference.store_key();
+        if !known.contains(store_key.as_str()) {
+            return UnknownCanisterSnafu {
+                reference: store_key,
+                known: known.iter().copied().collect::<Vec<_>>().join(", "),
+                path: customize_path,
             }
+            .fail();
         }
     }
     Ok(())
 }
 
-/// Warn about a customizations file belonging to a member project, whose options
-/// are not read.
+/// Warn about a customizations file belonging to a member project, whose
+/// variables are not read.
 ///
 /// A workspace collects its prompts once, in the root's file, where a
 /// `<project path>:` prefix reaches a member's canisters. A member's own file is
 /// still legitimate — it is what that project uses when deployed on its own — so
-/// finding one is not an error, but its options are silently inert here, which
+/// finding one is not an error, but its variables are silently inert here, which
 /// would install the canister with unintended init args.
 ///
 /// Members are read off the store keys of `workspace_canisters`, whose prefix is
@@ -504,8 +701,8 @@ pub async fn warn_unread_member_customize_files(
         if files.is_file(&path).await {
             tracing::warn!(
                 "Ignoring '{path}': a workspace declares its customizations once, in \
-                 '{CUSTOMIZE_FILE}' at its root. To prompt for these, copy the options there \
-                 and prefix each `canister` with '{member}:'."
+                 '{CUSTOMIZE_FILE}' at its root. To prompt for these, copy the variables there \
+                 and prefix each target's `canister` with '{member}:'."
             );
         }
     }
@@ -703,9 +900,74 @@ fn renumber_variants(value: &mut IDLValue) {
     }
 }
 
-/// A canister's init args from the manifest, as the Candid values the option's
-/// answers are substituted into. A canister with none starts from no args, which
-/// only a whole-argument field path (`0`) can then fill.
+/// Whether a value of this type can be written into an environment variable,
+/// whose value is a string.
+///
+/// The scalars have one unambiguous spelling as text and go in as it — a `nat`
+/// as its digits, a `principal` as its textual form. A `record`, `variant`,
+/// `vec` or `opt` has none: its Candid spelling is a thing no canister is
+/// likely to parse back out of an environment variable, so a variable typed
+/// that way and written to one is rejected before any question is asked rather
+/// than quietly filled with Candid source.
+fn is_env_renderable(env: &TypeEnv, ty: &Type) -> bool {
+    let Ok(traced) = env.trace_type(ty) else {
+        return false;
+    };
+    matches!(
+        traced.as_ref(),
+        TypeInner::Bool
+            | TypeInner::Text
+            | TypeInner::Principal
+            | TypeInner::Nat
+            | TypeInner::Int
+            | TypeInner::Nat8
+            | TypeInner::Nat16
+            | TypeInner::Nat32
+            | TypeInner::Nat64
+            | TypeInner::Int8
+            | TypeInner::Int16
+            | TypeInner::Int32
+            | TypeInner::Int64
+            | TypeInner::Float32
+            | TypeInner::Float64
+    )
+}
+
+/// An answer as the text an environment variable holds.
+///
+/// Not [`IDLValue`]'s own `Display`, which spells a value as Candid source:
+/// text comes back quoted and escaped, which is not what a canister reading the
+/// variable expects to find in it.
+///
+/// `None` for exactly what [`is_env_renderable`] rejects, which is why nothing
+/// that cannot be written ever reaches here.
+fn render_env_value(value: &IDLValue) -> Option<String> {
+    Some(match value {
+        IDLValue::Text(text) => text.clone(),
+        IDLValue::Bool(b) => b.to_string(),
+        IDLValue::Principal(p) => p.to_text(),
+        IDLValue::Nat(n) => n.to_string(),
+        IDLValue::Int(i) => i.to_string(),
+        IDLValue::Nat8(n) => n.to_string(),
+        IDLValue::Nat16(n) => n.to_string(),
+        IDLValue::Nat32(n) => n.to_string(),
+        IDLValue::Nat64(n) => n.to_string(),
+        IDLValue::Int8(n) => n.to_string(),
+        IDLValue::Int16(n) => n.to_string(),
+        IDLValue::Int32(n) => n.to_string(),
+        IDLValue::Int64(n) => n.to_string(),
+        IDLValue::Float32(f) => f.to_string(),
+        IDLValue::Float64(f) => f.to_string(),
+        // An untyped numeric literal, already held as the digits it was written
+        // with.
+        IDLValue::Number(n) => n.clone(),
+        _ => return None,
+    })
+}
+
+/// A canister's init args from the manifest, as the Candid values the answers
+/// are substituted into. A canister with none starts from no args, which only a
+/// whole-argument field path (`0`) can then fill.
 fn manifest_init_args(
     init_args: &HashMap<String, Option<CanisterArgs>>,
     canister: &str,
@@ -730,53 +992,76 @@ fn manifest_init_args(
     }
 }
 
-/// One option resolved against the deploy: what to ask, and which canisters
-/// receive the answer. Everything here is parsed before any prompt runs.
+/// One variable resolved against the deploy: what to ask, and every place in
+/// it the answer goes. Everything here is parsed before any prompt runs.
 #[derive(Debug)]
 pub struct CustomizePrompt {
-    /// The option's canisters as written, for naming the option when it is
-    /// asked about and in messages about it.
-    pub canisters: String,
+    /// The variable's name, as the file spells it: what labels the question and
+    /// what every message about it names.
+    pub name: String,
     /// What the file says to ask for.
     pub description: String,
-    /// The Candid type the answer is a value of, and the environment to read
-    /// it in. An environment variable's value is text, so its prompt asks for
-    /// `text` — the same question an init arg field of that type gets.
+    /// The Candid type the answer is a value of, and the environment to read it
+    /// in. One per variable, however many places the answer is written to — the
+    /// question is asked once, so there is one type to ask it at.
     pub type_env: TypeEnv,
     /// See [`type_env`](Self::type_env).
     pub ty: Type,
-    /// The subset of the option's canisters this deploy targets — never empty.
-    targets: Vec<String>,
-    target: PlannedTarget,
+    /// Every place this deploy writes the answer, one entry per canister — never
+    /// empty.
+    targets: Vec<PlannedTarget>,
 }
 
-/// A [`CustomizeTarget`] with everything the file spells as text already
-/// parsed, less the Candid type, which every prompt carries.
+impl CustomizePrompt {
+    /// Every place this answer goes, for messages about the question as a whole.
+    fn describe_targets(&self) -> String {
+        self.targets
+            .iter()
+            .map(PlannedTarget::describe)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// One destination of a prompt, resolved to a single canister of this deploy. A
+/// target naming several canisters becomes one of these for each.
 #[derive(Debug)]
-enum PlannedTarget {
+struct PlannedTarget {
+    /// Store key of the canister written to.
+    canister: String,
+    destination: PlannedDestination,
+}
+
+/// A [`Destination`] with everything the file spells as text already parsed.
+#[derive(Debug, Clone)]
+enum PlannedDestination {
     InitArgField { field_path: FieldPath },
     EnvVar { name: String },
 }
 
 impl PlannedTarget {
-    /// How the destination is named in messages about the option.
+    /// How this one place is named in messages about the variable.
     fn describe(&self) -> String {
-        match self {
-            Self::InitArgField { field_path } => format!("field path {:?}", field_path.text),
-            Self::EnvVar { name } => format!("environment variable {name:?}"),
-        }
+        let destination = match &self.destination {
+            PlannedDestination::InitArgField { field_path } => {
+                format!("field path {:?}", field_path.text)
+            }
+            PlannedDestination::EnvVar { name } => format!("environment variable {name:?}"),
+        };
+        format!("{destination} of canister {:?}", self.canister)
     }
 }
 
-/// Where the init args an init-arg option customizes come from.
+/// Where the init args an init-arg target writes into come from.
 pub enum InitArgsSource<'a> {
     /// Each canister's `init_args` as the manifest wrote them, keyed by store
     /// key. Answers are substituted into these.
     Manifest(&'a HashMap<String, Option<CanisterArgs>>),
     /// `--args`/`--args-file`, which replace a canister's init args outright
-    /// and outrank the file's options. No init-arg option is asked about —
-    /// its answer would go into args the deploy then discards — while
-    /// environment variable options are unaffected and still asked.
+    /// and outrank the file's variables. Every init-arg target is dropped —
+    /// its answer would go into args the deploy then discards — while a
+    /// variable's environment-variable targets are unaffected, so one written
+    /// to both places is still asked about.
     CommandLine,
 }
 
@@ -788,7 +1073,7 @@ pub enum InitArgsSource<'a> {
 #[derive(Debug)]
 pub struct CustomizePlan {
     prompts: Vec<CustomizePrompt>,
-    /// Each canister's args, accumulated across every option that names it.
+    /// Each canister's args, accumulated across every variable that names it.
     /// Seeded from the manifest before the first question, so an init_args
     /// format that cannot be customized is caught before the prompts rather
     /// than between them.
@@ -812,32 +1097,34 @@ impl CustomizePlan {
     ) -> Result<Customizations, ResolveCustomizationsError> {
         for prompt in &self.prompts {
             let mut value = ask(prompt).context(PromptSnafu {
-                canisters: &prompt.canisters,
-                target: prompt.target.describe(),
+                variable: &prompt.name,
+                targets: prompt.describe_targets(),
                 path: &self.customize_path,
             })?;
             // The answer is about to be substituted into args that are encoded
             // from their values alone. See [`renumber_variants`].
             renumber_variants(&mut value);
 
-            match &prompt.target {
-                PlannedTarget::InitArgField { field_path } => apply_answer(
-                    &mut self.working.init_args,
-                    &prompt.targets,
-                    field_path,
-                    value,
-                    &self.customize_path,
-                )?,
-                PlannedTarget::EnvVar { name } => {
-                    let IDLValue::Text(value) = value else {
-                        unreachable!("a prompt for `text` is answered with text");
-                    };
-                    for target in &prompt.targets {
+            for target in &prompt.targets {
+                match &target.destination {
+                    PlannedDestination::InitArgField { field_path } => apply_answer(
+                        &mut self.working.init_args,
+                        &prompt.name,
+                        &target.canister,
+                        field_path,
+                        value.clone(),
+                        &self.customize_path,
+                    )?,
+                    PlannedDestination::EnvVar { name } => {
+                        let text = render_env_value(&value).expect(
+                            "a variable whose type has no spelling as text is rejected \
+                             before any prompt runs",
+                        );
                         self.working
                             .env_vars
-                            .entry(target.clone())
+                            .entry(target.canister.clone())
                             .or_default()
-                            .insert(name.clone(), value.clone());
+                            .insert(name.clone(), text);
                     }
                 }
             }
@@ -848,10 +1135,10 @@ impl CustomizePlan {
 }
 
 /// The answers one `--customize` run collected, keyed by canister store key. A
-/// canister appears under `init_args` only once an option has customized a field
-/// of its init args, and under `env_vars` only once one has customized a variable
-/// of its own — the two are set through different calls and neither implies the
-/// other.
+/// canister appears under `init_args` only once a variable has written a field
+/// of its init args, and under `env_vars` only once one has written an
+/// environment variable of its own — the two are set through different calls and
+/// neither implies the other.
 #[derive(Debug, Default)]
 pub struct Customizations {
     pub init_args: HashMap<String, IDLArgs>,
@@ -860,8 +1147,8 @@ pub struct Customizations {
 
 impl Customizations {
     /// Lay a canister's answers over the environment variables it would
-    /// otherwise deploy with, leaving every variable no option asked about as the
-    /// manifest wrote it.
+    /// otherwise deploy with, leaving every environment variable the file says
+    /// nothing about as the manifest wrote it.
     pub fn overlay_env_vars(&self, canister: &str, settings: &mut Settings) {
         let Some(answers) = self.env_vars.get(canister) else {
             return;
@@ -873,39 +1160,36 @@ impl Customizations {
     }
 }
 
-/// Substitute one answer into every canister its option applies to.
+/// Substitute one answer into one canister's init args.
 ///
-/// `result` holds each canister's args across the whole run, so several options
-/// accumulate onto one canister and one option's answer reaches all of its
-/// canisters. Every target is present before this is called.
+/// `result` holds each canister's args across the whole run, so several
+/// variables accumulate onto one canister and one variable's answer reaches all
+/// of its canisters. Every init-arg target is present before this is called.
 fn apply_answer(
     result: &mut HashMap<String, IDLArgs>,
-    targets: &[String],
+    variable: &str,
+    canister: &str,
     field_path: &FieldPath,
     value: IDLValue,
     customize_path: &Path,
 ) -> Result<(), ResolveCustomizationsError> {
-    for target in targets {
-        let working_args = result
-            .get_mut(target)
-            .expect("every target's args are built before the prompts run");
-        substitute_field(working_args, field_path, value.clone(), customize_path).context(
-            SubstituteSnafu {
-                canister: target,
-                field_path: &field_path.text,
-            },
-        )?;
-    }
-    Ok(())
+    let working_args = result
+        .get_mut(canister)
+        .expect("every init-arg target's args are built before the prompts run");
+    substitute_field(working_args, field_path, value, customize_path).context(SubstituteSnafu {
+        variable,
+        canister,
+        field_path: &field_path.text,
+    })
 }
 
 /// Settle on every question this deploy is to be asked, without asking any of
 /// them. Only called once the user has opted in with `--customize`.
 ///
 /// Everything that can be rejected is parsed here, before the first question —
-/// an unparseable candid_type or an uncustomizable init_args format three
-/// options down must not surface after the user has already typed answers that
-/// would then be thrown away.
+/// an unparseable `type` or an uncustomizable init_args format three variables
+/// down must not surface after the user has already typed answers that would
+/// then be thrown away.
 pub fn plan_customizations(
     manifest: &CustomizeManifest,
     cnames: &[String],
@@ -918,72 +1202,96 @@ pub fn plan_customizations(
     // A reference that resolves to no canister at all is rejected by
     // `validate_canister_refs`, so what is skipped here is only ever a canister
     // outside the current scope — worth reporting, since a member-scoped deploy
-    // drops the rest of the workspace's options.
+    // drops the rest of the workspace's variables.
     let mut skipped: BTreeSet<String> = BTreeSet::new();
-    // Init-arg options dropped because the command line already fixed the args
-    // they would be substituted into. Reported for the same reason: an option
-    // the user wrote is going unasked.
+    // Init-arg targets dropped because the command line already fixed the args
+    // they would be substituted into. Reported for the same reason: a place the
+    // user asked to have written is going unwritten.
     let mut skipped_for_args: BTreeSet<String> = BTreeSet::new();
 
-    for option in &manifest.options {
-        let mut targets: Vec<String> = Vec::new();
-        for reference in option.canister.iter() {
-            let store_key = reference.store_key();
-            match cname_set.contains(store_key.as_str()) {
-                true => targets.push(store_key),
-                false => {
-                    skipped.insert(store_key);
+    for variable in &manifest.variables {
+        let mut planned: Vec<PlannedTarget> = Vec::new();
+        // Only of the targets that survive the filtering below: a variable whose
+        // one environment-variable target is out of scope is not asked at all,
+        // so its type never has to be writable as text.
+        let mut writes_env_var = false;
+
+        for target in &variable.targets {
+            // Nothing written into the init args would survive `--args`, which
+            // replaces them outright. The variable's other targets are no
+            // business of that flag's, so only these are dropped.
+            if matches!(target.destination, Destination::InitArgField { .. })
+                && matches!(init_args, InitArgsSource::CommandLine)
+            {
+                skipped_for_args.insert(variable.name.clone());
+                continue;
+            }
+
+            let mut canisters: Vec<String> = Vec::new();
+            for reference in target.canister.iter() {
+                let store_key = reference.store_key();
+                match cname_set.contains(store_key.as_str()) {
+                    true => canisters.push(store_key),
+                    false => {
+                        skipped.insert(store_key);
+                    }
                 }
             }
+            // No canister here would receive the answer.
+            if canisters.is_empty() {
+                continue;
+            }
+
+            let destination = match &target.destination {
+                Destination::InitArgField { field_path } => {
+                    let field_path = parse_field_path(field_path).context(FieldPathSnafu {
+                        variable: &variable.name,
+                        canisters: target.canister.joined(),
+                        path: customize_path,
+                    })?;
+                    PlannedDestination::InitArgField { field_path }
+                }
+                // Nothing left to parse: the name is validated as the file is
+                // read, and the type is the variable's.
+                Destination::EnvVar { name } => {
+                    writes_env_var = true;
+                    PlannedDestination::EnvVar { name: name.clone() }
+                }
+            };
+
+            planned.extend(canisters.into_iter().map(|canister| PlannedTarget {
+                canister,
+                destination: destination.clone(),
+            }));
         }
-        // No canister here would receive the answer, so do not ask for it.
-        if targets.is_empty() {
+
+        // Nowhere left to write the answer, so do not ask for it.
+        if planned.is_empty() {
             continue;
         }
 
-        let canisters = option.canister.joined();
+        let (type_env, ty) = parse_contextfree_candid_type_string(&variable.candid_type).context(
+            CandidTypeSnafu {
+                variable: &variable.name,
+                path: customize_path,
+            },
+        )?;
 
-        let (target, type_env, ty) = match &option.target {
-            CustomizeTarget::InitArgField {
-                field_path,
-                candid_type,
-            } => {
-                // Nothing this option could ask for would survive `--args`.
-                if matches!(init_args, InitArgsSource::CommandLine) {
-                    skipped_for_args.insert(canisters);
-                    continue;
-                }
-
-                let field_path = parse_field_path(field_path).context(FieldPathSnafu {
-                    canisters: &canisters,
-                    path: customize_path,
-                })?;
-
-                let (type_env, ty) =
-                    parse_contextfree_candid_type_string(candid_type).context(CandidTypeSnafu {
-                        canisters: &canisters,
-                        field_path: &field_path.text,
-                        path: customize_path,
-                    })?;
-
-                (PlannedTarget::InitArgField { field_path }, type_env, ty)
+        if writes_env_var && !is_env_renderable(&type_env, &ty) {
+            return EnvVarTypeSnafu {
+                variable: &variable.name,
+                type_str: &variable.candid_type,
+                path: customize_path,
             }
-            // Nothing left to parse: the name is validated as the file is read,
-            // and the value is always text.
-            CustomizeTarget::EnvVar { name } => (
-                PlannedTarget::EnvVar { name: name.clone() },
-                TypeEnv::new(),
-                TypeInner::Text.into(),
-            ),
-        };
+            .fail();
+        }
 
         prompts.push(CustomizePrompt {
-            canisters,
-            description: option.description.clone(),
+            name: variable.name.clone(),
+            description: variable.description.clone(),
             type_env,
             ty,
-            targets,
-            target,
+            targets: planned,
         });
     }
 
@@ -994,7 +1302,7 @@ pub fn plan_customizations(
             .collect::<Vec<_>>()
             .join(", ");
         tracing::warn!(
-            "Customize options skipped because their canister is not being deployed: {names}"
+            "Customize targets skipped because their canister is not being deployed: {names}"
         );
     }
 
@@ -1005,28 +1313,26 @@ pub fn plan_customizations(
             .collect::<Vec<_>>()
             .join(", ");
         tracing::warn!(
-            "Customize options for init argument fields skipped because --args or --args-file \
-             replaces the init args outright: {names}"
+            "Init argument targets skipped because --args or --args-file replaces the init args \
+             outright, for customize variable(s): {names}"
         );
     }
 
     let mut working = Customizations::default();
 
-    // Only the canisters an init-arg option names are entered: an env-var option
-    // has no use for its canister's init args, and must not be blocked by a
-    // format they cannot be customized in.
+    // Only the canisters an init-arg target names are entered: an
+    // environment-variable target has no use for its canister's init args, and
+    // must not be blocked by a format they cannot be customized in.
     if let InitArgsSource::Manifest(init_args) = init_args {
-        for prompt in &prompts {
-            if !matches!(prompt.target, PlannedTarget::InitArgField { .. }) {
+        for target in prompts.iter().flat_map(|p| &p.targets) {
+            if !matches!(target.destination, PlannedDestination::InitArgField { .. }) {
                 continue;
             }
-            for target in &prompt.targets {
-                if !working.init_args.contains_key(target) {
-                    working.init_args.insert(
-                        target.clone(),
-                        manifest_init_args(init_args, target, customize_path)?,
-                    );
-                }
+            if !working.init_args.contains_key(&target.canister) {
+                working.init_args.insert(
+                    target.canister.clone(),
+                    manifest_init_args(init_args, &target.canister, customize_path)?,
+                );
             }
         }
     }
@@ -1131,37 +1437,87 @@ mod tests {
         CanisterRefs(references.iter().copied().map(cref).collect())
     }
 
-    fn option_for(reference: &str) -> CustomizeOption {
-        options_for(&[reference])
+    /// A variable writing `.x` of one canister's init args, at `nat64`.
+    fn variable_for(name: &str, reference: &str) -> CustomizeVariable {
+        variable_for_many(name, &[reference])
     }
 
-    fn options_for(references: &[&str]) -> CustomizeOption {
-        CustomizeOption {
-            canister: crefs(references),
+    /// The same, as one target naming several canisters.
+    fn variable_for_many(name: &str, references: &[&str]) -> CustomizeVariable {
+        field_variable(name, &[(references, ".x")], "nat64")
+    }
+
+    /// A variable writing one init-arg field per `(canisters, field path)` pair.
+    fn field_variable(
+        name: &str,
+        targets: &[(&[&str], &str)],
+        candid_type: &str,
+    ) -> CustomizeVariable {
+        CustomizeVariable {
+            name: name.to_string(),
             description: "desc".to_string(),
-            target: CustomizeTarget::InitArgField {
-                field_path: ".x".to_string(),
-                candid_type: "nat64".to_string(),
-            },
+            candid_type: candid_type.to_string(),
+            targets: targets
+                .iter()
+                .map(|(references, field_path)| CustomizeTarget {
+                    canister: crefs(references),
+                    destination: Destination::InitArgField {
+                        field_path: (*field_path).to_string(),
+                    },
+                })
+                .collect(),
         }
     }
 
-    fn env_option_for(reference: &str, name: &str) -> CustomizeOption {
-        CustomizeOption {
-            canister: crefs(&[reference]),
+    /// A variable writing one environment variable of one canister, at `text`.
+    fn env_variable_for(name: &str, reference: &str, env: &str) -> CustomizeVariable {
+        CustomizeVariable {
+            name: name.to_string(),
             description: "desc".to_string(),
-            target: CustomizeTarget::EnvVar {
-                name: name.to_string(),
-            },
+            candid_type: "text".to_string(),
+            targets: vec![CustomizeTarget {
+                canister: crefs(&[reference]),
+                destination: Destination::EnvVar {
+                    name: env.to_string(),
+                },
+            }],
         }
     }
 
-    /// The working-args map `plan_customizations` builds before the prompts.
-    fn working(entries: &[(&str, &str)]) -> HashMap<String, IDLArgs> {
+    /// A manifest of variables that have already been built, bypassing the
+    /// whole-file checks — which have their own tests, over YAML.
+    fn manifest_of(variables: Vec<CustomizeVariable>) -> CustomizeManifest {
+        CustomizeManifest { variables }
+    }
+
+    /// Manifest init args in the Candid text form `plan_customizations` reads
+    /// them from.
+    fn candid_init_args(entries: &[(&str, &str)]) -> HashMap<String, Option<CanisterArgs>> {
         entries
             .iter()
-            .map(|(canister, args)| ((*canister).to_string(), parse_idl_args(args).expect("args")))
+            .map(|(canister, args)| {
+                (
+                    (*canister).to_string(),
+                    Some(CanisterArgs::Text {
+                        content: (*args).to_string(),
+                        format: ArgsFormat::Candid,
+                    }),
+                )
+            })
             .collect()
+    }
+
+    /// One named field of a single-argument record, by the id its name hashes
+    /// to — which is what a substituted record is keyed by.
+    fn field_of(args: &IDLArgs, name: &str) -> Option<IDLValue> {
+        let IDLValue::Record(fields) = args.args.first()? else {
+            return None;
+        };
+        let id = Label::Named(name.to_string()).get_id();
+        fields
+            .iter()
+            .find(|f| f.id.get_id() == id)
+            .map(|f| f.val.clone())
     }
 
     fn nat64_record_args(supply: u64) -> IDLArgs {
@@ -1513,24 +1869,51 @@ mod tests {
     async fn load_valid_file() {
         let files = project_files(
             r#"
-options:
-  - canister: my-canister
-    field_path: "0.supply"
-    candid_type: "nat64"
+variables:
+  - name: initial_supply
     description: "Initial supply"
+    type: "nat64"
+    targets:
+      - canister: my-canister
+        field_path: "0.supply"
 "#,
         );
         let manifest = load_customize_manifest(&files, Path::new(PROJECT_DIR))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(manifest.options.len(), 1);
-        assert_eq!(manifest.options[0].canister, crefs(&["my-canister"]));
+        let [variable] = &manifest.variables[..] else {
+            panic!("expected one variable");
+        };
+        assert_eq!(variable.name, "initial_supply");
+        assert_eq!(variable.candid_type, "nat64");
+        assert_eq!(variable.targets[0].canister, crefs(&["my-canister"]));
+    }
+
+    /// A variable written only into environment variables has no type to
+    /// declare: the value is text, which is what the default says.
+    #[tokio::test]
+    async fn load_file_defaults_the_type_to_text() {
+        let files = project_files(
+            r#"
+variables:
+  - name: api_endpoint
+    description: "Upstream API base URL"
+    targets:
+      - canister: frontend
+        env: API_ENDPOINT
+"#,
+        );
+        let manifest = load_customize_manifest(&files, Path::new(PROJECT_DIR))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.variables[0].candid_type, "text");
     }
 
     #[tokio::test]
     async fn load_malformed_file_err() {
-        let files = project_files("options: }{bad yaml");
+        let files = project_files("variables: }{bad yaml");
         let err = load_customize_manifest(&files, Path::new(PROJECT_DIR))
             .await
             .unwrap_err();
@@ -1541,9 +1924,7 @@ options:
     fn plan_rejects_binary_init_args() {
         // Surfaces the format check before any interactive prompt by giving the canister
         // non-Candid init args.
-        let manifest = CustomizeManifest {
-            options: vec![option_for("c")],
-        };
+        let manifest = manifest_of(vec![variable_for("supply", "c")]);
         let init_args = HashMap::from([("c".to_string(), Some(CanisterArgs::Binary(vec![0u8])))]);
         let err = plan_customizations(
             &manifest,
@@ -1562,12 +1943,10 @@ options:
     }
 
     #[test]
-    fn plan_asks_nothing_when_no_options_match_deployment() {
-        // Manifest targets canister "a", deployment is for "b" — every option is
+    fn plan_asks_nothing_when_no_variable_matches_the_deployment() {
+        // Manifest targets canister "a", deployment is for "b" — every target is
         // filtered out, leaving nothing to ask.
-        let manifest = CustomizeManifest {
-            options: vec![option_for("a")],
-        };
+        let manifest = manifest_of(vec![variable_for("supply", "a")]);
         let plan = plan_customizations(
             &manifest,
             &["b".to_string()],
@@ -1579,13 +1958,14 @@ options:
     }
 
     #[test]
-    fn plan_skips_init_arg_options_when_the_command_line_supplies_args() {
+    fn plan_skips_init_arg_targets_when_the_command_line_supplies_args() {
         // `--args` replaces the init args outright, so asking for a field of
         // them would collect an answer the deploy discards. The canister's
-        // environment is not part of that, so its option is still asked.
-        let manifest = CustomizeManifest {
-            options: vec![option_for("c"), env_option_for("c", "API_ENDPOINT")],
-        };
+        // environment is not part of that, so that variable is still asked.
+        let manifest = manifest_of(vec![
+            variable_for("supply", "c"),
+            env_variable_for("endpoint", "c", "API_ENDPOINT"),
+        ]);
         let plan = plan_customizations(
             &manifest,
             &["c".to_string()],
@@ -1594,18 +1974,57 @@ options:
         )
         .unwrap();
         let [prompt] = plan.prompts() else {
-            panic!("expected only the environment variable option to be asked");
+            panic!("expected only the environment variable to be asked");
         };
-        assert!(matches!(prompt.target, PlannedTarget::EnvVar { .. }));
+        assert_eq!(prompt.name, "endpoint");
+    }
+
+    /// `--args` is about the init args, so it drops a variable's init-arg
+    /// targets and leaves the rest of them — the variable is still asked, and
+    /// its answer still reaches the places the flag has nothing to say about.
+    #[test]
+    fn plan_keeps_the_other_targets_of_a_variable_the_command_line_half_silences() {
+        let manifest = manifest_of(vec![CustomizeVariable {
+            name: "endpoint".to_string(),
+            description: "desc".to_string(),
+            candid_type: "text".to_string(),
+            targets: vec![
+                CustomizeTarget {
+                    canister: crefs(&["backend"]),
+                    destination: Destination::InitArgField {
+                        field_path: ".endpoint".to_string(),
+                    },
+                },
+                CustomizeTarget {
+                    canister: crefs(&["frontend"]),
+                    destination: Destination::EnvVar {
+                        name: "API_ENDPOINT".to_string(),
+                    },
+                },
+            ],
+        }]);
+        let plan = plan_customizations(
+            &manifest,
+            &["backend".to_string(), "frontend".to_string()],
+            InitArgsSource::CommandLine,
+            Path::new(CUSTOMIZE_FILE),
+        )
+        .unwrap();
+
+        let [prompt] = plan.prompts() else {
+            panic!("the variable is still asked for its environment variable target");
+        };
+        let [target] = &prompt.targets[..] else {
+            panic!("expected only the environment variable target to survive");
+        };
+        assert_eq!(target.canister, "frontend");
     }
 
     #[test]
     fn plan_does_not_read_init_args_the_command_line_replaces() {
         // The format check is moot for the same reason the prompt is: nothing
         // is substituted into args that are about to be thrown away.
-        let manifest = CustomizeManifest {
-            options: vec![option_for("c")],
-        };
+        let manifest = manifest_of(vec![variable_for("supply", "c")]);
         plan_customizations(
             &manifest,
             &["c".to_string()],
@@ -1696,11 +2115,13 @@ options:
     async fn load_file_with_project_prefix() {
         let files = project_files(
             r#"
-options:
-  - canister: services/open-crm:backend
-    field_path: ".supply"
-    candid_type: "nat64"
+variables:
+  - name: supply
     description: "Initial supply"
+    type: "nat64"
+    targets:
+      - canister: services/open-crm:backend
+        field_path: ".supply"
 "#,
         );
         let manifest = load_customize_manifest(&files, Path::new(PROJECT_DIR))
@@ -1708,7 +2129,7 @@ options:
             .unwrap()
             .unwrap();
         assert_eq!(
-            manifest.options[0].canister,
+            manifest.variables[0].targets[0].canister,
             crefs(&["services/open-crm:backend"])
         );
     }
@@ -1719,11 +2140,13 @@ options:
         // file rather than surfacing later as a missing canister.
         let files = project_files(
             r#"
-options:
-  - canister: /srv/open-crm:backend
-    field_path: ".supply"
-    candid_type: "nat64"
+variables:
+  - name: supply
     description: "Initial supply"
+    type: "nat64"
+    targets:
+      - canister: /srv/open-crm:backend
+        field_path: ".supply"
 "#,
         );
         let err = load_customize_manifest(&files, Path::new(PROJECT_DIR))
@@ -1735,9 +2158,7 @@ options:
 
     #[test]
     fn validate_accepts_member_canister() {
-        let manifest = CustomizeManifest {
-            options: vec![option_for("services/open-crm:backend")],
-        };
+        let manifest = manifest_of(vec![variable_for("supply", "services/open-crm:backend")]);
         validate_canister_refs(
             &manifest,
             &["frontend", "services/open-crm:backend"],
@@ -1750,9 +2171,7 @@ options:
     fn validate_rejects_misspelled_project() {
         // The canister exists, but under a different member — the kind of mistake
         // the scope filter in `plan_customizations` would otherwise swallow.
-        let manifest = CustomizeManifest {
-            options: vec![option_for("services/open_crm:backend")],
-        };
+        let manifest = manifest_of(vec![variable_for("supply", "services/open_crm:backend")]);
         let err = validate_canister_refs(
             &manifest,
             &["frontend", "services/open-crm:backend"],
@@ -1768,31 +2187,38 @@ options:
     fn parse_refs_single_string() {
         let manifest: CustomizeManifest = serde_yaml::from_str(
             r#"
-options:
-  - canister: frontend
-    field_path: ".title"
-    candid_type: "text"
+variables:
+  - name: site_title
     description: "Site title"
+    type: "text"
+    targets:
+      - canister: frontend
+        field_path: ".title"
 "#,
         )
         .unwrap();
-        assert_eq!(manifest.options[0].canister, crefs(&["frontend"]));
+        assert_eq!(
+            manifest.variables[0].targets[0].canister,
+            crefs(&["frontend"])
+        );
     }
 
     #[test]
     fn parse_refs_list() {
         let manifest: CustomizeManifest = serde_yaml::from_str(
             r#"
-options:
-  - canister: [frontend, "services/open-crm:backend"]
-    field_path: ".admin"
-    candid_type: "principal"
+variables:
+  - name: admin
     description: "Administrator"
+    type: "principal"
+    targets:
+      - canister: [frontend, "services/open-crm:backend"]
+        field_path: ".admin"
 "#,
         )
         .unwrap();
         assert_eq!(
-            manifest.options[0].canister,
+            manifest.variables[0].targets[0].canister,
             crefs(&["frontend", "services/open-crm:backend"])
         );
     }
@@ -1801,11 +2227,13 @@ options:
     fn parse_refs_empty_list_err() {
         let err = serde_yaml::from_str::<CustomizeManifest>(
             r#"
-options:
-  - canister: []
-    field_path: ".admin"
-    candid_type: "principal"
+variables:
+  - name: admin
     description: "Administrator"
+    type: "principal"
+    targets:
+      - canister: []
+        field_path: ".admin"
 "#,
         )
         .unwrap_err();
@@ -1819,11 +2247,13 @@ options:
         // into a generic "did not match any variant".
         let err = serde_yaml::from_str::<CustomizeManifest>(
             r#"
-options:
-  - canister: [frontend, "/srv/open-crm:backend"]
-    field_path: ".admin"
-    candid_type: "principal"
+variables:
+  - name: admin
     description: "Administrator"
+    type: "principal"
+    targets:
+      - canister: [frontend, "/srv/open-crm:backend"]
+        field_path: ".admin"
 "#,
         )
         .unwrap_err();
@@ -1831,115 +2261,167 @@ options:
         assert!(msg.contains("relative to the workspace root"), "got: {msg}");
     }
 
+    /// The point of a target naming several canisters: one question, and every
+    /// canister in it substituted into its own args.
     #[test]
-    fn apply_answer_reaches_every_canister() {
-        // One answer, several canisters: each is substituted into its own args,
-        // which start from its own manifest init_args.
-        let mut result = working(&[
+    fn resolve_writes_one_answer_to_every_canister_of_a_target() {
+        let manifest = manifest_of(vec![field_variable(
+            "supply",
+            &[(&["frontend", "services/open-crm:backend"], ".supply")],
+            "nat64",
+        )]);
+        let init_args = candid_init_args(&[
             ("frontend", "(record { supply = 0 : nat64 })"),
             (
                 "services/open-crm:backend",
                 "(record { supply = 7 : nat64 })",
             ),
         ]);
-        let targets = vec![
-            "frontend".to_string(),
-            "services/open-crm:backend".to_string(),
-        ];
-
-        apply_answer(
-            &mut result,
-            &targets,
-            &parse_field_path(".supply").unwrap(),
-            IDLValue::Nat64(42),
+        let answered = plan_customizations(
+            &manifest,
+            &[
+                "frontend".to_string(),
+                "services/open-crm:backend".to_string(),
+            ],
+            InitArgsSource::Manifest(&init_args),
             Path::new(CUSTOMIZE_FILE),
         )
+        .unwrap()
+        .resolve(|_| Ok(IDLValue::Nat64(42)))
         .unwrap();
 
-        for target in &targets {
-            let IDLValue::Record(fields) = &result[target].args[0] else {
-                panic!("expected record for {target}");
-            };
-            assert!(
-                matches!(fields[0].val, IDLValue::Nat64(42)),
-                "{target} did not receive the answer: {:?}",
-                fields[0].val
+        for canister in ["frontend", "services/open-crm:backend"] {
+            assert_eq!(
+                field_of(&answered.init_args[canister], "supply"),
+                Some(IDLValue::Nat64(42)),
+                "{canister} did not receive the answer"
             );
         }
     }
 
+    /// The point of the whole shape: one question, written into unrelated
+    /// places — a field of one canister's init args and an environment variable
+    /// of another.
     #[test]
-    fn apply_answer_accumulates_across_options() {
-        // A canister named by more than one option keeps the earlier answers: the
-        // second option substitutes into the args the first one produced.
-        let mut result = working(&[(
+    fn resolve_writes_one_answer_to_destinations_of_different_kinds() {
+        let manifest = manifest_of(vec![CustomizeVariable {
+            name: "api_endpoint".to_string(),
+            description: "Upstream API base URL".to_string(),
+            candid_type: "text".to_string(),
+            targets: vec![
+                CustomizeTarget {
+                    canister: crefs(&["backend"]),
+                    destination: Destination::InitArgField {
+                        field_path: ".endpoint".to_string(),
+                    },
+                },
+                CustomizeTarget {
+                    canister: crefs(&["frontend", "admin-ui"]),
+                    destination: Destination::EnvVar {
+                        name: "API_ENDPOINT".to_string(),
+                    },
+                },
+            ],
+        }]);
+        let init_args = candid_init_args(&[("backend", "(record { endpoint = \"\" })")]);
+        let answered = plan_customizations(
+            &manifest,
+            &[
+                "backend".to_string(),
+                "frontend".to_string(),
+                "admin-ui".to_string(),
+            ],
+            InitArgsSource::Manifest(&init_args),
+            Path::new(CUSTOMIZE_FILE),
+        )
+        .unwrap()
+        .resolve(|_| Ok(IDLValue::Text("https://api".to_string())))
+        .unwrap();
+
+        assert_eq!(
+            field_of(&answered.init_args["backend"], "endpoint"),
+            Some(IDLValue::Text("https://api".to_string()))
+        );
+        for canister in ["frontend", "admin-ui"] {
+            assert_eq!(
+                answered.env_vars[canister]["API_ENDPOINT"], "https://api",
+                "{canister} did not receive the answer"
+            );
+        }
+        // The init args of a canister only an environment variable was written
+        // to are never read, so they are not carried as customized either.
+        assert!(!answered.init_args.contains_key("frontend"));
+    }
+
+    /// A canister named by more than one variable keeps the earlier answers: the
+    /// second substitutes into the args the first one produced.
+    #[test]
+    fn resolve_accumulates_across_variables() {
+        let manifest = manifest_of(vec![
+            field_variable("supply", &[(&["frontend"], ".supply")], "nat64"),
+            field_variable("limit", &[(&["frontend"], ".limit")], "nat64"),
+        ]);
+        let init_args = candid_init_args(&[(
             "frontend",
             "(record { supply = 0 : nat64; limit = 0 : nat64 })",
         )]);
-        let targets = vec!["frontend".to_string()];
+        let mut answers = [IDLValue::Nat64(42), IDLValue::Nat64(99)].into_iter();
+        let answered = plan_customizations(
+            &manifest,
+            &["frontend".to_string()],
+            InitArgsSource::Manifest(&init_args),
+            Path::new(CUSTOMIZE_FILE),
+        )
+        .unwrap()
+        .resolve(|_| Ok(answers.next().expect("one answer per prompt")))
+        .unwrap();
 
-        for (path, value) in [(".supply", 42u64), (".limit", 99)] {
-            apply_answer(
-                &mut result,
-                &targets,
-                &parse_field_path(path).unwrap(),
-                IDLValue::Nat64(value),
-                Path::new(CUSTOMIZE_FILE),
-            )
-            .unwrap();
-        }
-
-        let IDLValue::Record(fields) = &result["frontend"].args[0] else {
-            panic!("expected record");
-        };
-        let value_of = |name: &str| {
-            let id = Label::Named(name.to_string()).get_id();
-            fields
-                .iter()
-                .find(|f| f.id.get_id() == id)
-                .map(|f| f.val.clone())
-        };
-        assert!(matches!(value_of("supply"), Some(IDLValue::Nat64(42))));
-        assert!(matches!(value_of("limit"), Some(IDLValue::Nat64(99))));
+        let args = &answered.init_args["frontend"];
+        assert_eq!(field_of(args, "supply"), Some(IDLValue::Nat64(42)));
+        assert_eq!(field_of(args, "limit"), Some(IDLValue::Nat64(99)));
     }
 
+    /// Only one of the variable's canisters lacks the field, so the error has to
+    /// say which — the variable itself names several.
     #[test]
-    fn apply_answer_names_the_failing_canister() {
-        // Only one of the option's canisters lacks the field, so the error has to
-        // say which — the option itself names several.
-        let mut result = working(&[
+    fn resolve_names_the_failing_canister() {
+        let manifest = manifest_of(vec![field_variable(
+            "supply",
+            &[(&["frontend", "services/open-crm:backend"], ".supply")],
+            "nat64",
+        )]);
+        let init_args = candid_init_args(&[
             ("frontend", "(record { supply = 0 : nat64 })"),
             (
                 "services/open-crm:backend",
                 "(record { other = 0 : nat64 })",
             ),
         ]);
-
-        let err = apply_answer(
-            &mut result,
+        let err = plan_customizations(
+            &manifest,
             &[
                 "frontend".to_string(),
                 "services/open-crm:backend".to_string(),
             ],
-            &parse_field_path(".supply").unwrap(),
-            IDLValue::Nat64(42),
+            InitArgsSource::Manifest(&init_args),
             Path::new(CUSTOMIZE_FILE),
         )
+        .unwrap()
+        .resolve(|_| Ok(IDLValue::Nat64(42)))
         .unwrap_err();
 
         assert!(matches!(err, ResolveCustomizationsError::Substitute { .. }));
         let msg = err.to_string();
         assert!(msg.contains("services/open-crm:backend"), "got: {msg}");
         assert!(msg.contains(".supply"), "got: {msg}");
+        assert!(msg.contains("supply"), "got: {msg}");
     }
 
     #[test]
-    fn plan_skips_option_whose_canisters_are_all_out_of_scope() {
+    fn plan_skips_a_variable_whose_canisters_are_all_out_of_scope() {
         // Neither canister is being deployed, so there is nothing to apply an
         // answer to and nothing to ask.
-        let manifest = CustomizeManifest {
-            options: vec![options_for(&["a", "services/dep:b"])],
-        };
+        let manifest = manifest_of(vec![variable_for_many("supply", &["a", "services/dep:b"])]);
         let plan = plan_customizations(
             &manifest,
             &["c".to_string()],
@@ -1951,41 +2433,38 @@ options:
     }
 
     #[test]
-    fn parse_option_with_env_target() {
+    fn parse_target_with_env_destination() {
         let manifest: CustomizeManifest = serde_yaml::from_str(
             r#"
-options:
-  - canister: frontend
-    env: API_ENDPOINT
+variables:
+  - name: api_endpoint
     description: "Upstream API base URL"
+    targets:
+      - canister: frontend
+        env: API_ENDPOINT
 "#,
         )
         .unwrap();
         assert_eq!(
-            manifest.options[0].target,
-            CustomizeTarget::EnvVar {
+            manifest.variables[0].targets[0].destination,
+            Destination::EnvVar {
                 name: "API_ENDPOINT".to_string()
             }
         );
     }
 
-    /// The two targets are alternatives, and a half-written option names neither
-    /// unambiguously. Each shape gets its own message, which an untagged enum
-    /// would have flattened into "did not match any variant".
+    /// The two destinations are alternatives, and a half-written target names
+    /// neither unambiguously. Each shape gets its own message, which an untagged
+    /// enum would have flattened into "did not match any variant".
     #[test]
-    fn parse_option_rejects_ambiguous_targets() {
+    fn parse_target_rejects_ambiguous_destinations() {
         for (fields, expected) in [
-            (
-                "field_path: \".supply\"\n    candid_type: nat64\n    env: SUPPLY",
-                "not both",
-            ),
-            ("field_path: \".supply\"", "no `candid_type`"),
-            ("candid_type: nat64", "no `field_path`"),
-            ("", "customizes nothing"),
+            ("field_path: \".supply\"\n        env: SUPPLY", "not both"),
+            ("", "writes nothing"),
         ] {
             let yaml = format!(
-                "options:\n  - canister: frontend\n    description: d\n    {}\n",
-                fields
+                "variables:\n  - name: v\n    description: d\n    targets:\n      \
+                 - canister: frontend\n        {fields}\n",
             );
             let err = serde_yaml::from_str::<CustomizeManifest>(&yaml).unwrap_err();
             let msg = err.to_string();
@@ -1994,15 +2473,17 @@ options:
     }
 
     #[test]
-    fn parse_option_rejects_env_name_carrying_a_value() {
-        // `env: KEY=value` is a shell assignment; the value is what the option
+    fn parse_target_rejects_env_name_carrying_a_value() {
+        // `env: KEY=value` is a shell assignment; the value is what the variable
         // prompts for, so the name stands alone.
         let err = serde_yaml::from_str::<CustomizeManifest>(
             r#"
-options:
-  - canister: frontend
-    env: "API_ENDPOINT=https://api.example.com"
+variables:
+  - name: api_endpoint
     description: "Upstream API base URL"
+    targets:
+      - canister: frontend
+        env: "API_ENDPOINT=https://api.example.com"
 "#,
         )
         .unwrap_err();
@@ -2011,13 +2492,15 @@ options:
     }
 
     #[test]
-    fn parse_option_rejects_empty_env_name() {
+    fn parse_target_rejects_empty_env_name() {
         let err = serde_yaml::from_str::<CustomizeManifest>(
             r#"
-options:
-  - canister: frontend
-    env: ""
+variables:
+  - name: api_endpoint
     description: "Upstream API base URL"
+    targets:
+      - canister: frontend
+        env: ""
 "#,
         )
         .unwrap_err();
@@ -2028,31 +2511,241 @@ options:
     }
 
     #[test]
-    fn parse_option_rejects_unknown_field() {
-        // A misspelled target key would otherwise read as an option with no
-        // target at all, blaming the wrong thing.
-        let err = serde_yaml::from_str::<CustomizeManifest>(
-            r#"
-options:
-  - canister: frontend
-    env_var: API_ENDPOINT
-    description: "Upstream API base URL"
-"#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("env_var"), "got: {err}");
+    fn parse_target_rejects_unknown_field() {
+        // A misspelled destination key would otherwise read as a target writing
+        // nothing at all, blaming the wrong thing. `candid_type` is among what
+        // this catches: the type is the variable's now, not the target's.
+        for (field, expected) in [
+            ("env_var: API_ENDPOINT", "env_var"),
+            (
+                "field_path: \".x\"\n        candid_type: text",
+                "candid_type",
+            ),
+        ] {
+            let yaml = format!(
+                "variables:\n  - name: v\n    description: d\n    targets:\n      \
+                 - canister: frontend\n        {field}\n",
+            );
+            let err = serde_yaml::from_str::<CustomizeManifest>(&yaml).unwrap_err();
+            assert!(err.to_string().contains(expected), "got: {err}");
+        }
     }
 
     #[test]
-    fn plan_does_not_read_init_args_for_an_env_option() {
-        // Init args are parsed up front for the canisters an init-arg option
-        // names — an env-var option has no use for them, and a canister whose
+    fn parse_rejects_a_variable_writing_nowhere() {
+        let err = serde_yaml::from_str::<CustomizeManifest>(
+            "variables:\n  - name: v\n    description: d\n    targets: []\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("empty `targets`"), "got: {err}");
+    }
+
+    #[test]
+    fn parse_rejects_a_variable_with_no_name() {
+        let err = serde_yaml::from_str::<CustomizeManifest>(
+            "variables:\n  - name: \"\"\n    description: d\n    targets:\n      \
+             - canister: frontend\n        env: X\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("empty `name`"), "got: {err}");
+    }
+
+    #[test]
+    fn parse_rejects_two_variables_sharing_a_name() {
+        let err = serde_yaml::from_str::<CustomizeManifest>(
+            r#"
+variables:
+  - name: endpoint
+    description: d
+    targets:
+      - canister: frontend
+        env: A
+  - name: endpoint
+    description: d
+    targets:
+      - canister: frontend
+        env: B
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("both named"), "got: {err}");
+    }
+
+    /// Two variables writing one place would leave whichever was asked last
+    /// silently winning. Spelling the field path differently does not make them
+    /// different places, so the comparison is of parsed paths.
+    #[test]
+    fn parse_rejects_two_variables_writing_the_same_field() {
+        let err = serde_yaml::from_str::<CustomizeManifest>(
+            r#"
+variables:
+  - name: supply
+    description: d
+    type: nat64
+    targets:
+      - canister: [frontend, backend]
+        field_path: ".supply"
+  - name: initial_supply
+    description: d
+    type: nat64
+    targets:
+      - canister: backend
+        field_path: "0.supply"
+"#,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("\"supply\""), "got: {msg}");
+        assert!(msg.contains("\"initial_supply\""), "got: {msg}");
+        assert!(msg.contains("\"backend\""), "got: {msg}");
+    }
+
+    #[test]
+    fn parse_rejects_two_variables_writing_the_same_env_var() {
+        let err = serde_yaml::from_str::<CustomizeManifest>(
+            r#"
+variables:
+  - name: endpoint
+    description: d
+    targets:
+      - canister: frontend
+        env: API_ENDPOINT
+  - name: upstream
+    description: d
+    targets:
+      - canister: frontend
+        env: API_ENDPOINT
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("API_ENDPOINT"), "got: {err}");
+    }
+
+    #[test]
+    fn parse_rejects_one_variable_writing_a_place_twice() {
+        let err = serde_yaml::from_str::<CustomizeManifest>(
+            r#"
+variables:
+  - name: endpoint
+    description: d
+    targets:
+      - canister: [frontend, backend]
+        env: API_ENDPOINT
+      - canister: backend
+        env: API_ENDPOINT
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("twice"), "got: {err}");
+    }
+
+    /// A variable written to an environment variable has to have a spelling as
+    /// text. A composite does not, and is rejected before the question is asked
+    /// rather than filling the variable with Candid source.
+    #[test]
+    fn plan_rejects_a_composite_type_written_to_an_env_var() {
+        let manifest = manifest_of(vec![CustomizeVariable {
+            name: "limits".to_string(),
+            description: "desc".to_string(),
+            candid_type: "record { soft : nat; hard : nat }".to_string(),
+            targets: vec![CustomizeTarget {
+                canister: crefs(&["frontend"]),
+                destination: Destination::EnvVar {
+                    name: "LIMITS".to_string(),
+                },
+            }],
+        }]);
+        let err = plan_customizations(
+            &manifest,
+            &["frontend".to_string()],
+            InitArgsSource::Manifest(&HashMap::new()),
+            Path::new(CUSTOMIZE_FILE),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PlanCustomizationsError::EnvVarType { .. }));
+        let msg = err.to_string();
+        assert!(msg.contains("\"limits\""), "got: {msg}");
+    }
+
+    /// The same type written only into init args is fine: a record goes into a
+    /// record field as the value it is.
+    #[test]
+    fn plan_accepts_a_composite_type_written_only_to_init_args() {
+        let manifest = manifest_of(vec![field_variable(
+            "limits",
+            &[(&["frontend"], ".limits")],
+            "record { soft : nat; hard : nat }",
+        )]);
+        let init_args = candid_init_args(&[(
+            "frontend",
+            "(record { limits = record { soft = 0; hard = 0 } })",
+        )]);
+        plan_customizations(
+            &manifest,
+            &["frontend".to_string()],
+            InitArgsSource::Manifest(&init_args),
+            Path::new(CUSTOMIZE_FILE),
+        )
+        .expect("a record is a fine value for a record field");
+    }
+
+    /// A non-text scalar goes into an environment variable as the text it
+    /// plainly spells — digits, not the Candid source `42 : nat64` and not a
+    /// quoted string.
+    #[test]
+    fn resolve_renders_a_scalar_into_an_env_var() {
+        let manifest = manifest_of(vec![CustomizeVariable {
+            name: "port".to_string(),
+            description: "desc".to_string(),
+            candid_type: "nat16".to_string(),
+            targets: vec![CustomizeTarget {
+                canister: crefs(&["frontend"]),
+                destination: Destination::EnvVar {
+                    name: "PORT".to_string(),
+                },
+            }],
+        }]);
+        let answered = plan_customizations(
+            &manifest,
+            &["frontend".to_string()],
+            InitArgsSource::Manifest(&HashMap::new()),
+            Path::new(CUSTOMIZE_FILE),
+        )
+        .unwrap()
+        .resolve(|_| Ok(IDLValue::Nat16(8080)))
+        .unwrap();
+        assert_eq!(answered.env_vars["frontend"]["PORT"], "8080");
+    }
+
+    /// Text goes in bare. `IDLValue`'s own `Display` would quote and escape it,
+    /// which is Candid source rather than what a canister reads out of the
+    /// variable.
+    #[test]
+    fn resolve_renders_text_into_an_env_var_unquoted() {
+        let manifest = manifest_of(vec![env_variable_for("endpoint", "frontend", "API")]);
+        let answered = plan_customizations(
+            &manifest,
+            &["frontend".to_string()],
+            InitArgsSource::Manifest(&HashMap::new()),
+            Path::new(CUSTOMIZE_FILE),
+        )
+        .unwrap()
+        .resolve(|_| Ok(IDLValue::Text("https://api\"x".to_string())))
+        .unwrap();
+        assert_eq!(answered.env_vars["frontend"]["API"], "https://api\"x");
+    }
+
+    #[test]
+    fn plan_does_not_read_init_args_for_an_env_var_target() {
+        // Init args are parsed up front for the canisters an init-arg target
+        // names — an env-var target has no use for them, and a canister whose
         // init args cannot be customized is still free to have its environment
         // customized. Both canisters here have uncustomizable init args, so the
         // failure naming only "d" is what shows "c" was left alone.
-        let manifest = CustomizeManifest {
-            options: vec![env_option_for("c", "API_ENDPOINT"), option_for("d")],
-        };
+        let manifest = manifest_of(vec![
+            env_variable_for("endpoint", "c", "API_ENDPOINT"),
+            variable_for("supply", "d"),
+        ]);
         let init_args = HashMap::from([
             ("c".to_string(), Some(CanisterArgs::Binary(vec![0u8]))),
             ("d".to_string(), Some(CanisterArgs::Binary(vec![0u8]))),
@@ -2090,7 +2783,7 @@ options:
     }
 
     #[test]
-    fn overlay_env_vars_keeps_the_variables_no_option_asked_about() {
+    fn overlay_env_vars_keeps_the_variables_nothing_asked_about() {
         let customizations = Customizations {
             init_args: HashMap::new(),
             env_vars: HashMap::from([(
@@ -2124,9 +2817,10 @@ options:
 
     #[test]
     fn validate_rejects_unknown_canister_in_a_list() {
-        let manifest = CustomizeManifest {
-            options: vec![options_for(&["frontend", "services/open_crm:backend"])],
-        };
+        let manifest = manifest_of(vec![variable_for_many(
+            "supply",
+            &["frontend", "services/open_crm:backend"],
+        )]);
         let err = validate_canister_refs(
             &manifest,
             &["frontend", "services/open-crm:backend"],
@@ -2143,9 +2837,7 @@ options:
     fn validate_rejects_member_canister_named_without_prefix() {
         // A member's canister is only reachable through its project path, so the
         // bare local name is not a canister of the workspace.
-        let manifest = CustomizeManifest {
-            options: vec![option_for("backend")],
-        };
+        let manifest = manifest_of(vec![variable_for("supply", "backend")]);
         assert!(
             validate_canister_refs(
                 &manifest,
@@ -2162,23 +2854,12 @@ options:
     /// Left as it came, the canister could not decode its own init args.
     #[test]
     fn resolve_renumbers_an_answered_variant_so_the_args_encode() {
-        let manifest = CustomizeManifest {
-            options: vec![CustomizeOption {
-                canister: crefs(&["c"]),
-                description: "desc".to_string(),
-                target: CustomizeTarget::InitArgField {
-                    field_path: ".mode".to_string(),
-                    candid_type: "variant { fast; slow }".to_string(),
-                },
-            }],
-        };
-        let init_args = HashMap::from([(
-            "c".to_string(),
-            Some(CanisterArgs::Text {
-                content: "(record { mode = variant { fast } })".to_string(),
-                format: ArgsFormat::Candid,
-            }),
+        let manifest = manifest_of(vec![field_variable(
+            "mode",
+            &[(&["c"], ".mode")],
+            "variant { fast; slow }",
         )]);
+        let init_args = candid_init_args(&[("c", "(record { mode = variant { fast } })")]);
         let plan = plan_customizations(
             &manifest,
             &["c".to_string()],

@@ -1679,11 +1679,13 @@ fn bundle_includes_customize_file() {
     write_string(&project_dir.join("icp.yaml"), &pm).expect("failed to write project manifest");
 
     let customize_yaml = indoc::indoc! {r#"
-        options:
-          - canister: my-canister
-            field_path: ".name"
-            candid_type: "text"
+        variables:
+          - name: greeting_target
             description: "Greeting target"
+            type: "text"
+            targets:
+              - canister: my-canister
+                field_path: ".name"
     "#};
     write_string(&project_dir.join("icp_customize.yaml"), customize_yaml)
         .expect("failed to write customize manifest");
@@ -1769,27 +1771,38 @@ fn bundle_customize_file_addresses_member_canisters() {
     let ctx = TestContext::new();
     let project_dir = customize_workspace(&ctx);
 
-    // The third option names both canisters, so it is asked once and both
-    // receive the answer — a list has to survive the round trip into the bundle
-    // just as a single reference does. The fourth targets an environment
-    // variable rather than an init argument field.
+    // The third variable's target names both canisters, so it is asked once and
+    // both receive the answer — a list has to survive the round trip into the
+    // bundle just as a single reference does. The fourth is written into two
+    // places of different kinds, one of them a member's canister: a variable
+    // spanning the workspace has to survive it too.
     let customize_yaml = indoc::indoc! {r#"
-        options:
-          - canister: frontend
-            field_path: ".title"
-            candid_type: "text"
+        variables:
+          - name: site_title
             description: "Site title"
-          - canister: services/open-crm:backend
-            field_path: ".quota"
-            candid_type: "nat64"
+            type: "text"
+            targets:
+              - canister: frontend
+                field_path: ".title"
+          - name: storage_quota
             description: "Storage quota"
-          - canister: [frontend, "services/open-crm:backend"]
-            field_path: ".admin"
-            candid_type: "principal"
+            type: "nat64"
+            targets:
+              - canister: services/open-crm:backend
+                field_path: ".quota"
+          - name: admin
             description: "Administrator"
-          - canister: services/open-crm:backend
-            env: API_ENDPOINT
+            type: "principal"
+            targets:
+              - canister: [frontend, "services/open-crm:backend"]
+                field_path: ".admin"
+          - name: api_endpoint
             description: "Upstream API base URL"
+            targets:
+              - canister: services/open-crm:backend
+                field_path: ".endpoint"
+              - canister: frontend
+                env: API_ENDPOINT
     "#};
     write_string(&project_dir.join("icp_customize.yaml"), customize_yaml)
         .expect("failed to write customize manifest");
@@ -1853,11 +1866,13 @@ fn bundle_rejects_unknown_customize_canister() {
     write_string(
         &project_dir.join("icp_customize.yaml"),
         indoc::indoc! {r#"
-            options:
-              - canister: [frontend, "services/open_crm:backend"]
-                field_path: ".admin"
-                candid_type: "principal"
+            variables:
+              - name: admin
                 description: "Administrator"
+                type: "principal"
+                targets:
+                  - canister: [frontend, "services/open_crm:backend"]
+                    field_path: ".admin"
         "#},
     )
     .expect("failed to write customize manifest");
@@ -1874,24 +1889,25 @@ fn bundle_rejects_unknown_customize_canister() {
         );
 }
 
-/// An option customizes a field of the init args or an environment variable, and
+/// A target writes a field of the init args or an environment variable, and
 /// naming both leaves it ambiguous which the answer is for. Rejecting it while
 /// bundling keeps the ambiguity from reaching whoever deploys the bundle, and the
 /// message has to say which two keys are in conflict.
 #[test]
-fn bundle_rejects_customize_option_with_two_targets() {
+fn bundle_rejects_customize_target_with_two_destinations() {
     let ctx = TestContext::new();
     let project_dir = customize_workspace(&ctx);
 
     write_string(
         &project_dir.join("icp_customize.yaml"),
         indoc::indoc! {r#"
-            options:
-              - canister: frontend
-                field_path: ".endpoint"
-                candid_type: "text"
-                env: API_ENDPOINT
+            variables:
+              - name: api_endpoint
                 description: "Upstream API base URL"
+                targets:
+                  - canister: frontend
+                    field_path: ".endpoint"
+                    env: API_ENDPOINT
         "#},
     )
     .expect("failed to write customize manifest");
@@ -1906,7 +1922,7 @@ fn bundle_rejects_customize_option_with_two_targets() {
 
 /// A member's own customizations file is what that project uses when deployed on
 /// its own, so vendoring it is not an error — but the workspace reads only the
-/// root's file, and the member's options would otherwise vanish silently.
+/// root's file, and the member's variables would otherwise vanish silently.
 #[test]
 fn bundle_warns_about_member_customize_file() {
     let ctx = TestContext::new();
@@ -1915,17 +1931,19 @@ fn bundle_warns_about_member_customize_file() {
     write_string(
         &project_dir.join("services/open-crm/icp_customize.yaml"),
         indoc::indoc! {r#"
-            options:
-              - canister: backend
-                field_path: ".admin"
-                candid_type: "principal"
+            variables:
+              - name: admin
                 description: "Administrator"
+                type: "principal"
+                targets:
+                  - canister: backend
+                    field_path: ".admin"
         "#},
     )
     .expect("failed to write member customize manifest");
 
     // Deliberately no file at the root: that is the case where the member's
-    // options would otherwise vanish without a trace.
+    // variables would otherwise vanish without a trace.
     let bundle_path = project_dir.join("bundle.tar.gz");
     ctx.icp()
         .current_dir(&project_dir)

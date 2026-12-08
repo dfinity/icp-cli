@@ -8,6 +8,8 @@ air-gapped signing, extensions
 
 # Unreleased
 
+# v1.10.0
+
 * feat: `icp deploy` in `--mode auto` (the default) no longer upgrades a canister whose wasm hasn't changed. Pass `--mode upgrade` to force the upgrade; `--args` and `--args-file` also force it. Behavior change: in `auto` mode, `upgrade_args` are no longer applied on their own; when the wasm is unchanged, the canister is not upgraded and the new `upgrade_args` are not delivered until you deploy with `--mode upgrade`.
 
 # v1.9.0

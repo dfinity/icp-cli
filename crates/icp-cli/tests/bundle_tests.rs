@@ -1660,6 +1660,412 @@ fn bundle_packages_plugin_sync_steps() {
     );
 }
 
+/// `icp_customize.yaml` next to the project manifest must be packaged at the archive root
+/// verbatim, so the bundled project can be deployed with its customize prompts intact.
+#[test]
+fn bundle_includes_customize_file() {
+    let ctx = TestContext::new();
+    let project_dir = ctx.create_project_dir("icp");
+    let wasm_src = ctx.make_asset("example_icp_mo.wasm");
+
+    let pm = formatdoc! {r#"
+        canisters:
+          - name: my-canister
+            build:
+              steps:
+                - type: script
+                  command: cp '{wasm_src}' "$ICP_WASM_OUTPUT_PATH"
+    "#};
+    write_string(&project_dir.join("icp.yaml"), &pm).expect("failed to write project manifest");
+
+    let customize_yaml = indoc::indoc! {r#"
+        variables:
+          - name: greeting_target
+            description: "Greeting target"
+            type: "text"
+            targets:
+              - canister: my-canister
+                field_path: ".name"
+    "#};
+    write_string(&project_dir.join("icp_customize.yaml"), customize_yaml)
+        .expect("failed to write customize manifest");
+
+    let bundle_path = project_dir.join("bundle.tar.gz");
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["project", "bundle", "--output", bundle_path.as_str()])
+        .assert()
+        .success();
+
+    let bundle_bytes = fs::read(bundle_path.as_std_path()).expect("failed to read bundle");
+    let gz = GzDecoder::new(BufReader::new(bundle_bytes.as_slice()));
+    let mut archive = Archive::new(gz);
+
+    let mut found: Option<String> = None;
+    for entry in archive.entries().expect("failed to read archive entries") {
+        let mut entry = entry.expect("failed to read archive entry");
+        let path = entry
+            .path()
+            .expect("entry path")
+            .to_string_lossy()
+            .into_owned();
+        if path == "icp_customize.yaml" {
+            let mut s = String::new();
+            entry.read_to_string(&mut s).expect("read customize entry");
+            found = Some(s);
+        }
+    }
+    let bundled = found.expect("icp_customize.yaml not found in bundle");
+    assert_eq!(bundled, customize_yaml);
+}
+
+/// A workspace fixture for the customize tests: a root project with a `frontend`
+/// canister and a `services/open-crm` dependency declaring `backend`, so the
+/// dependency's canister is store-keyed `services/open-crm:backend`.
+fn customize_workspace(ctx: &TestContext) -> PathBuf {
+    let project_dir = ctx.create_project_dir("icp");
+    let wasm_src = ctx.make_asset("example_icp_mo.wasm");
+
+    let build_step = formatdoc! {r#"
+        build:
+              steps:
+                - type: script
+                  command: cp '{wasm_src}' "$ICP_WASM_OUTPUT_PATH"
+    "#};
+
+    let dep_dir = project_dir.join("services/open-crm");
+    create_dir_all(&dep_dir).expect("failed to create dependency dir");
+    write_string(
+        &dep_dir.join("icp.yaml"),
+        &formatdoc! {r#"
+            canisters:
+              - name: backend
+                {build_step}
+        "#},
+    )
+    .expect("failed to write dependency manifest");
+
+    write_string(
+        &project_dir.join("icp.yaml"),
+        &formatdoc! {r#"
+            canisters:
+              - name: frontend
+                {build_step}
+            dependencies:
+              - name: open-crm
+                path: ./services/open-crm
+                canisters: [backend]
+        "#},
+    )
+    .expect("failed to write project manifest");
+
+    project_dir
+}
+
+/// A workspace declares its customizations once, at its root, and reaches a
+/// member's canister through the member's workspace-relative path. The file is
+/// bundled at the archive root only — the member lands at that same relative
+/// path in the archive, so the prefixed reference resolves after extraction.
+#[test]
+fn bundle_customize_file_addresses_member_canisters() {
+    let ctx = TestContext::new();
+    let project_dir = customize_workspace(&ctx);
+
+    // The third variable's target names both canisters, so it is asked once and
+    // both receive the answer — a list has to survive the round trip into the
+    // bundle just as a single reference does. The fourth is written into two
+    // places of different kinds, one of them a member's canister: a variable
+    // spanning the workspace has to survive it too.
+    let customize_yaml = indoc::indoc! {r#"
+        variables:
+          - name: site_title
+            description: "Site title"
+            type: "text"
+            targets:
+              - canister: frontend
+                field_path: ".title"
+          - name: storage_quota
+            description: "Storage quota"
+            type: "nat64"
+            targets:
+              - canister: services/open-crm:backend
+                field_path: ".quota"
+          - name: admin
+            description: "Administrator"
+            type: "principal"
+            targets:
+              - canister: [frontend, "services/open-crm:backend"]
+                field_path: ".admin"
+          - name: api_endpoint
+            description: "Upstream API base URL"
+            targets:
+              - canister: services/open-crm:backend
+                field_path: ".endpoint"
+              - canister: frontend
+                env: API_ENDPOINT
+    "#};
+    write_string(&project_dir.join("icp_customize.yaml"), customize_yaml)
+        .expect("failed to write customize manifest");
+
+    let bundle_path = project_dir.join("bundle.tar.gz");
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["project", "bundle", "--output", bundle_path.as_str()])
+        .assert()
+        .success();
+
+    let bundle_bytes = fs::read(bundle_path.as_std_path()).expect("failed to read bundle");
+    let gz = GzDecoder::new(BufReader::new(bundle_bytes.as_slice()));
+    let mut archive = Archive::new(gz);
+
+    let mut entries: Vec<String> = Vec::new();
+    let mut root_customize: Option<String> = None;
+    for entry in archive.entries().expect("failed to read archive entries") {
+        let mut entry = entry.expect("failed to read archive entry");
+        let path = entry
+            .path()
+            .expect("entry path")
+            .to_string_lossy()
+            .into_owned();
+        if path == "icp_customize.yaml" {
+            let mut s = String::new();
+            entry.read_to_string(&mut s).expect("read customize entry");
+            root_customize = Some(s);
+        }
+        entries.push(path);
+    }
+
+    assert_eq!(
+        root_customize.expect("icp_customize.yaml not found in bundle"),
+        customize_yaml
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.ends_with("icp_customize.yaml"))
+            .count(),
+        1,
+        "customizations must appear once, at the archive root: {entries:?}"
+    );
+    // The prefix in `services/open-crm:backend` is the member's archive
+    // directory, so the reference still names a canister of the extracted bundle.
+    assert!(
+        entries.iter().any(|e| e == "services/open-crm/icp.yaml"),
+        "member manifest missing from bundle: {entries:?}"
+    );
+}
+
+/// A project path that names no member is a typo, not a canister left out of the
+/// deploy — reject it while bundling rather than letting it reach whoever
+/// deploys the bundle. Every entry of a list is checked, not just the first.
+#[test]
+fn bundle_rejects_unknown_customize_canister() {
+    let ctx = TestContext::new();
+    let project_dir = customize_workspace(&ctx);
+
+    write_string(
+        &project_dir.join("icp_customize.yaml"),
+        indoc::indoc! {r#"
+            variables:
+              - name: admin
+                description: "Administrator"
+                type: "principal"
+                targets:
+                  - canister: [frontend, "services/open_crm:backend"]
+                    field_path: ".admin"
+        "#},
+    )
+    .expect("failed to write customize manifest");
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["project", "bundle", "--output", "bundle.tar.gz"])
+        .assert()
+        .failure()
+        .stderr(
+            contains("services/open_crm:backend")
+                .and(contains("not part of this workspace"))
+                .and(contains("services/open-crm:backend")),
+        );
+}
+
+/// A target writes a field of the init args or an environment variable, and
+/// naming both leaves it ambiguous which the answer is for. Rejecting it while
+/// bundling keeps the ambiguity from reaching whoever deploys the bundle, and the
+/// message has to say which two keys are in conflict.
+#[test]
+fn bundle_rejects_customize_target_with_two_destinations() {
+    let ctx = TestContext::new();
+    let project_dir = customize_workspace(&ctx);
+
+    write_string(
+        &project_dir.join("icp_customize.yaml"),
+        indoc::indoc! {r#"
+            variables:
+              - name: api_endpoint
+                description: "Upstream API base URL"
+                targets:
+                  - canister: frontend
+                    field_path: ".endpoint"
+                    env: API_ENDPOINT
+        "#},
+    )
+    .expect("failed to write customize manifest");
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["project", "bundle", "--output", "bundle.tar.gz"])
+        .assert()
+        .failure()
+        .stderr(contains("not both").and(contains("`env`")));
+}
+
+/// A bundle is answered by whoever extracts it, who has no file to fix, so what
+/// the file gets wrong has to be caught while its author is still the one being
+/// told. A field path that does not parse is rejected as the file is read, so
+/// the message says where in the file it sits.
+#[test]
+fn bundle_rejects_customize_field_path_that_does_not_parse() {
+    let ctx = TestContext::new();
+    let project_dir = customize_workspace(&ctx);
+
+    write_string(
+        &project_dir.join("icp_customize.yaml"),
+        indoc::indoc! {r#"
+            variables:
+              - name: admin
+                description: "Administrator"
+                type: "principal"
+                targets:
+                  - canister: frontend
+                    field_path: ".admin."
+        "#},
+    )
+    .expect("failed to write customize manifest");
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["project", "bundle", "--output", "bundle.tar.gz"])
+        .assert()
+        .failure()
+        .stderr(contains("no field name after it").and(contains("icp_customize.yaml")));
+}
+
+/// The same for a `type` that is not a Candid type: nobody could be asked for a
+/// value of it, and nothing before the prompt would otherwise notice.
+#[test]
+fn bundle_rejects_customize_type_that_is_not_candid() {
+    let ctx = TestContext::new();
+    let project_dir = customize_workspace(&ctx);
+
+    write_string(
+        &project_dir.join("icp_customize.yaml"),
+        indoc::indoc! {r#"
+            variables:
+              - name: admin
+                description: "Administrator"
+                type: "prinicpal"
+                targets:
+                  - canister: frontend
+                    field_path: ".admin"
+        "#},
+    )
+    .expect("failed to write customize manifest");
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["project", "bundle", "--output", "bundle.tar.gz"])
+        .assert()
+        .failure()
+        .stderr(contains("invalid `type`").and(contains("\"admin\"")));
+}
+
+/// An environment variable's value is text, so a variable written into one has
+/// to have a spelling as text. A record does not, and the bundle is where that
+/// is caught rather than after the question has been asked.
+#[test]
+fn bundle_rejects_customize_composite_type_written_to_an_env_var() {
+    let ctx = TestContext::new();
+    let project_dir = customize_workspace(&ctx);
+
+    write_string(
+        &project_dir.join("icp_customize.yaml"),
+        indoc::indoc! {r#"
+            variables:
+              - name: limits
+                description: "Rate limits"
+                type: "record { soft : nat; hard : nat }"
+                targets:
+                  - canister: frontend
+                    env: LIMITS
+        "#},
+    )
+    .expect("failed to write customize manifest");
+
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["project", "bundle", "--output", "bundle.tar.gz"])
+        .assert()
+        .failure()
+        .stderr(contains("no spelling as text").and(contains("\"limits\"")));
+}
+
+/// A member's own customizations file is what that project uses when deployed on
+/// its own, so vendoring it is not an error — but the workspace reads only the
+/// root's file, and the member's variables would otherwise vanish silently.
+#[test]
+fn bundle_warns_about_member_customize_file() {
+    let ctx = TestContext::new();
+    let project_dir = customize_workspace(&ctx);
+
+    write_string(
+        &project_dir.join("services/open-crm/icp_customize.yaml"),
+        indoc::indoc! {r#"
+            variables:
+              - name: admin
+                description: "Administrator"
+                type: "principal"
+                targets:
+                  - canister: backend
+                    field_path: ".admin"
+        "#},
+    )
+    .expect("failed to write member customize manifest");
+
+    // Deliberately no file at the root: that is the case where the member's
+    // variables would otherwise vanish without a trace.
+    let bundle_path = project_dir.join("bundle.tar.gz");
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args(["project", "bundle", "--output", bundle_path.as_str()])
+        .assert()
+        .success()
+        .stderr(contains("services/open-crm").and(contains("icp_customize.yaml")));
+
+    let bundle_bytes = fs::read(bundle_path.as_std_path()).expect("failed to read bundle");
+    let gz = GzDecoder::new(BufReader::new(bundle_bytes.as_slice()));
+    let mut archive = Archive::new(gz);
+    let entries: Vec<String> = archive
+        .entries()
+        .expect("failed to read archive entries")
+        .map(|entry| {
+            entry
+                .expect("failed to read archive entry")
+                .path()
+                .expect("entry path")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e == "services/open-crm/icp_customize.yaml"),
+        "the member's file must not be bundled: {entries:?}"
+    );
+}
+
 /// Plugin wasms are stored once per distinct content in the whole bundle, at
 /// `plugins/<sha256>.wasm` in the archive root, however many steps name them: the
 /// same bytes reached from two different source files, used by two canisters,

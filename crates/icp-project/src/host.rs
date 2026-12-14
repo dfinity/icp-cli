@@ -125,7 +125,7 @@ impl Host {
             wasm: Arc::new(crate::canister::wasm::UnimplementedMockFetch),
             network: Arc::new(crate::network::MockNetworkAccessor::new()),
             random: Arc::new(crate::random::FirstChoice),
-            timer: Arc::new(crate::timer::Immediate),
+            timer: Arc::new(crate::timer::Virtual::default()),
             observer: Arc::new(Ignore),
         }
     }

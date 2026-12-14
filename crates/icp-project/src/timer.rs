@@ -146,6 +146,7 @@ mod virtual_clock {
                 clock.next_id += 1;
                 clock.waits.insert(key, Some(cx.waker().clone()));
                 self.key = Some(key);
+                drop(clock);
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             };
@@ -158,22 +159,26 @@ mod virtual_clock {
             if earliest == Some(key) {
                 clock.now = deadline;
                 // Whatever else is now due finishes when next polled.
-                for waker in clock
+                let due: Vec<Waker> = clock
                     .waits
                     .range(..=(deadline, u64::MAX))
-                    .filter_map(|(_, w)| w.as_ref())
-                {
-                    waker.wake_by_ref();
-                }
+                    .filter(|(k, _)| **k != key)
+                    .filter_map(|(_, w)| w.clone())
+                    .collect();
+                drop(clock);
+                due.into_iter().for_each(Waker::wake);
                 return Poll::Ready(());
             }
 
             clock.waits.insert(key, Some(cx.waker().clone()));
-            if let Some(waker) = earliest
+            // The earliest wait may belong to a task with nothing else to wake
+            // it; time cannot move on until it is polled again.
+            let first = earliest
                 .and_then(|first| clock.waits.get(&first))
-                .and_then(Option::as_ref)
-            {
-                waker.wake_by_ref();
+                .and_then(Option::clone);
+            drop(clock);
+            if let Some(waker) = first {
+                waker.wake();
             }
             Poll::Pending
         }
@@ -181,8 +186,21 @@ mod virtual_clock {
 
     impl Drop for Wait {
         fn drop(&mut self) {
-            if let Some(key) = self.key {
-                lock(&self.clock).waits.remove(&key);
+            let Some(key) = self.key else { return };
+            let mut clock = lock(&self.clock);
+            let was_earliest = clock.waits.keys().next() == Some(&key);
+            clock.waits.remove(&key);
+            // A wait that came after this one, finished or given up on, may be
+            // pending only because this one was in its way, in a task nothing
+            // else will wake: wake it so the clock can move on to it.
+            let next = if was_earliest {
+                clock.waits.values().next().and_then(Option::clone)
+            } else {
+                None
+            };
+            drop(clock);
+            if let Some(waker) = next {
+                waker.wake();
             }
         }
     }
@@ -222,6 +240,77 @@ mod tests {
         let result = block_on(timeout(&clock, Duration::from_secs(30), inner));
         assert!(result.unwrap().is_err(), "the inner timeout fires first");
         assert_eq!(clock.elapsed(), Duration::from_secs(2));
+    }
+
+    /// Pending once, then done: a future that finishes on its next poll.
+    struct YieldOnce(bool);
+
+    impl Future for YieldOnce {
+        type Output = ();
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<()> {
+            if self.0 {
+                return std::task::Poll::Ready(());
+            }
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+
+    /// Runs `tasks` as tasks of their own, in that order, until none can make
+    /// progress, and says how many of them finished.
+    fn run_as_tasks(tasks: Vec<std::pin::Pin<Box<dyn Future<Output = ()>>>>) -> usize {
+        use futures::{executor::LocalPool, task::LocalSpawnExt};
+        use std::{cell::Cell, rc::Rc};
+
+        let mut pool = LocalPool::new();
+        let finished = Rc::new(Cell::new(0));
+        for task in tasks {
+            let finished = finished.clone();
+            pool.spawner()
+                .spawn_local(async move {
+                    task.await;
+                    finished.set(finished.get() + 1);
+                })
+                .unwrap();
+        }
+        pool.run_until_stalled();
+        finished.get()
+    }
+
+    #[test]
+    fn a_wait_that_ends_hands_the_clock_to_the_next_task() {
+        let clock = Virtual::default();
+        // The later wait is spawned first, so it has found the earlier one in
+        // its way and is waiting to be woken when the earlier one ends.
+        let (later, earlier) = (clock.clone(), clock.clone());
+        let finished = run_as_tasks(vec![
+            Box::pin(async move { later.sleep(Duration::from_secs(5)).await }),
+            Box::pin(async move { earlier.sleep(Duration::from_secs(1)).await }),
+        ]);
+        assert_eq!(finished, 2, "every task finishes");
+        assert_eq!(clock.elapsed(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_wait_given_up_on_hands_the_clock_to_the_next_task() {
+        let clock = Virtual::default();
+        // The earlier wait is dropped, unfinished, when what it times out
+        // finishes first.
+        let (later, earlier) = (clock.clone(), clock.clone());
+        let finished = run_as_tasks(vec![
+            Box::pin(async move { later.sleep(Duration::from_secs(5)).await }),
+            Box::pin(async move {
+                let raced = timeout(&earlier, Duration::from_secs(1), YieldOnce(false)).await;
+                assert!(raced.is_ok(), "what was timed finished first");
+            }),
+        ]);
+        assert_eq!(finished, 2, "every task finishes");
+        assert_eq!(clock.elapsed(), Duration::from_secs(5));
     }
 
     #[test]

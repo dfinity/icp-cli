@@ -1,5 +1,6 @@
 User-agent: *
-Allow: /1.10/
+Allow: /1.11/
+Disallow: /1.10/
 Disallow: /1.9/
 Disallow: /1.8/
 Disallow: /1.7/

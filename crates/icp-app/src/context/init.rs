@@ -271,6 +271,7 @@ pub fn initialize(
             wasm,
             network: netaccess.clone(),
             random: Arc::new(icp_project::random::HostRandom),
+            timer: Arc::new(icp_project::timer::HostTimer),
             observer: telemetry_data.clone(),
         },
         dirs,

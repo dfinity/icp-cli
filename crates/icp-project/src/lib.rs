@@ -43,6 +43,7 @@ pub mod random;
 pub mod signal;
 pub mod store_artifact;
 pub mod store_id;
+pub mod timer;
 pub mod untrusted;
 
 /// The per-project state directory. `cache` holds what can be thrown away and

@@ -628,7 +628,7 @@ async fn sync(
         let calls = calls.clone();
         let cid = *cid;
         async move {
-            wait_until_serving_queries(calls.as_ref(), cid)
+            wait_until_serving_queries(host.timer.as_ref(), calls.as_ref(), cid)
                 .await
                 .map_err(
                     |NotServingQueriesError {

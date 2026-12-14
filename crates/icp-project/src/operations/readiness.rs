@@ -11,6 +11,7 @@ use candid::Principal;
 use snafu::Snafu;
 
 use crate::calls::{Call, CallError, CanisterCalls};
+use crate::timer::{self, Timer};
 
 /// No probe observed the canister serving queries within the wait's budget:
 /// every replica that answered saw it stopped, stopping or absent, or none
@@ -29,6 +30,9 @@ pub struct NotServingQueriesError {
 const READINESS_PROBE_METHOD: &str = "<icp-cli readiness probe>";
 
 /// Wait until the canister's *query* path consistently observes it as Running.
+///
+/// The clock is the host's ([`Timer`]): a caller without one — a browser, a
+/// canister — supplies its own, which is why nothing here names a runtime.
 ///
 /// After `start_canister` the canister is Running in the subnet's certified
 /// state, but query calls are eventually-consistent reads: each is answered by a
@@ -53,6 +57,7 @@ const READINESS_PROBE_METHOD: &str = "<icp-cli readiness probe>";
 /// The same probe stands in for `canister_status` where the caller may not be
 /// allowed to read the status: a canister that stays stopped never passes it.
 pub async fn wait_until_serving_queries(
+    timer: &dyn Timer,
     calls: &dyn CanisterCalls,
     canister_id: Principal,
 ) -> Result<(), NotServingQueriesError> {
@@ -73,7 +78,7 @@ pub async fn wait_until_serving_queries(
             // as an update, which the probe timeout below has no room for.
             let probe =
                 calls.query(Call::new(canister_id, READINESS_PROBE_METHOD, Vec::new()).direct());
-            let ready = match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
+            let ready = match timer::timeout(timer, PROBE_TIMEOUT, probe).await {
                 Ok(Ok(_)) => true,                       // replied -> Running
                 Ok(Err(err)) => is_serving_reject(&err), // non-stopped reject -> Running
                 Err(_elapsed) => false,                  // probe timed out -> inconclusive
@@ -87,11 +92,11 @@ pub async fn wait_until_serving_queries(
             } else {
                 consecutive_ready = 0;
             }
-            tokio::time::sleep(POLL_INTERVAL).await;
+            timer.sleep(POLL_INTERVAL).await;
         }
     };
 
-    match tokio::time::timeout(READINESS_BUDGET, poll).await {
+    match timer::timeout(timer, READINESS_BUDGET, poll).await {
         Ok(()) => Ok(()),
         Err(_elapsed) => NotServingQueriesSnafu {
             canister_id,
@@ -125,7 +130,157 @@ fn is_serving_reject(err: &CallError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use async_trait::async_trait;
+    use futures::executor::block_on;
+
     use super::*;
+    use crate::{calls::Authority, timer::Virtual};
+
+    /// Answers each readiness probe with what `answer` gives for the probe's
+    /// number, counted from zero. `None` is a probe that never completes.
+    struct Probes<F> {
+        answer: F,
+        sent: AtomicUsize,
+    }
+
+    impl<F> Probes<F> {
+        fn new(answer: F) -> Self {
+            Self {
+                answer,
+                sent: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl<F> CanisterCalls for Probes<F>
+    where
+        F: Fn(usize) -> Option<Result<Vec<u8>, CallError>> + Send + Sync,
+    {
+        fn caller(&self) -> Principal {
+            Principal::anonymous()
+        }
+
+        async fn update(&self, _call: Call) -> Result<Vec<u8>, CallError> {
+            unimplemented!("the readiness wait only queries")
+        }
+
+        async fn query(&self, _call: Call) -> Result<Vec<u8>, CallError> {
+            match (self.answer)(self.sent.fetch_add(1, Ordering::SeqCst)) {
+                Some(answer) => answer,
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn metadata_section(
+            &self,
+            _canister: Principal,
+            _path: &str,
+            _authority: Authority,
+        ) -> Result<Option<Vec<u8>>, CallError> {
+            unimplemented!("the readiness wait only queries")
+        }
+
+        async fn controllers(
+            &self,
+            _canister: Principal,
+        ) -> Result<Option<Vec<Principal>>, CallError> {
+            unimplemented!("the readiness wait only queries")
+        }
+
+        async fn module_hash(&self, _canister: Principal) -> Result<Option<Vec<u8>>, CallError> {
+            unimplemented!("the readiness wait only queries")
+        }
+
+        async fn subnet_of(&self, _canister: Principal) -> Result<Principal, CallError> {
+            unimplemented!("the readiness wait only queries")
+        }
+
+        async fn subnet_uses_engine_operator(&self, _subnet: Principal) -> Result<bool, CallError> {
+            unimplemented!("the readiness wait only queries")
+        }
+    }
+
+    fn stopped() -> Option<Result<Vec<u8>, CallError>> {
+        Some(Err(reject(Some("IC0508"), "Canister abc is stopped")))
+    }
+
+    fn serving() -> Option<Result<Vec<u8>, CallError>> {
+        Some(Err(reject(
+            Some("IC0536"),
+            "Canister abc has no query method '<icp-cli readiness probe>'",
+        )))
+    }
+
+    #[test]
+    fn a_canister_that_stays_stopped_runs_out_the_budget() {
+        let clock = Virtual::default();
+        let calls = Probes::new(|_| stopped());
+        let err = block_on(wait_until_serving_queries(
+            &clock,
+            &calls,
+            Principal::anonymous(),
+        ))
+        .unwrap_err();
+        assert_eq!(err.seconds, 30);
+        assert_eq!(clock.elapsed(), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn probes_that_never_answer_run_out_the_budget() {
+        let clock = Virtual::default();
+        let calls = Probes::new(|_| None);
+        let err = block_on(wait_until_serving_queries(
+            &clock,
+            &calls,
+            Principal::anonymous(),
+        ))
+        .unwrap_err();
+        assert_eq!(err.seconds, 30);
+        assert_eq!(clock.elapsed(), Duration::from_secs(30));
+        // Each probe is given 2s and followed by 0.5s before the next.
+        assert_eq!(calls.sent.load(Ordering::SeqCst), 12);
+    }
+
+    #[test]
+    fn a_canister_that_comes_up_is_waited_for() {
+        let clock = Virtual::default();
+        // Stopped for 3 probes, a hung probe, then serving.
+        let calls = Probes::new(|n| match n {
+            0..3 => stopped(),
+            3 => None,
+            _ => serving(),
+        });
+        block_on(wait_until_serving_queries(
+            &clock,
+            &calls,
+            Principal::anonymous(),
+        ))
+        .unwrap();
+        // Four 0.5s polls after the failed probes, the hung one's 2s, and one
+        // more 0.5s between the two serving probes.
+        assert_eq!(clock.elapsed(), Duration::from_millis(4500));
+        assert_eq!(calls.sent.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn waits_on_one_clock_share_its_time() {
+        let clock = Arc::new(Virtual::default());
+        let up = Probes::new(|n| if n < 2 { stopped() } else { serving() });
+        let down = Probes::new(|_| stopped());
+        let (up, down) = block_on(futures::future::join(
+            wait_until_serving_queries(clock.as_ref(), &up, Principal::anonymous()),
+            wait_until_serving_queries(clock.as_ref(), &down, Principal::anonymous()),
+        ));
+        up.unwrap();
+        assert_eq!(down.unwrap_err().seconds, 30);
+        assert_eq!(clock.elapsed(), Duration::from_secs(30));
+    }
 
     fn reject(code: Option<&str>, message: &str) -> CallError {
         CallError::Rejected {

@@ -106,8 +106,9 @@ pub(crate) async fn exec(ctx: &Context, args: &SyncArgs) -> Result<(), anyhow::E
     try_join_all(sync_canisters.iter().map(|(cid, _, _)| {
         let calls = calls.clone();
         let cid = *cid;
+        let timer = ctx.host.timer.clone();
         async move {
-            wait_until_serving_queries(calls.as_ref(), cid)
+            wait_until_serving_queries(timer.as_ref(), calls.as_ref(), cid)
                 .await
                 .map_err(|e| {
                     anyhow!(

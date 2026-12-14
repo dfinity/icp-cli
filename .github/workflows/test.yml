@@ -128,7 +128,7 @@ jobs:
           cache-bin: false
 
       - name: Install nextest
-        uses: taiki-e/install-action@e9e8e031bcd90cdbe8ac6bb1d376f8596e587fbf # v2.70.2
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: nextest
 
@@ -257,13 +257,32 @@ jobs:
           mops --version
 
       - name: Install ic-wasm
+        if: ${{ !contains(matrix.os, 'windows') }}
         run: |
           curl --proto '=https' --tlsv1.2 -LsSf https://github.com/dfinity/ic-wasm/releases/download/0.9.10/ic-wasm-installer.sh | sh
           which ic-wasm
           ic-wasm --version
 
+      # The cargo-dist installer extracts the Windows .zip with `unzip`, which
+      # newer windows-2025 images no longer ship. Fetch and extract the release
+      # zip with PowerShell instead, which every Windows image has.
+      - name: Install ic-wasm (Windows)
+        if: ${{ contains(matrix.os, 'windows') }}
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'ic-wasm.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'ic-wasm'
+          Invoke-WebRequest -Uri 'https://github.com/dfinity/ic-wasm/releases/download/0.9.10/ic-wasm-x86_64-pc-windows-msvc.zip' -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash
+          if ($hash -ne '6E8EF0DB837C8E89788924DC2285BD1649530AF5F93C391FBD1B0DF61F9AF2CE') {
+            throw "ic-wasm zip checksum mismatch: $hash"
+          }
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $dest
+          & (Join-Path $dest 'ic-wasm.exe') --version
+
       - name: Install wasm-tools and nextest
-        uses: taiki-e/install-action@e9e8e031bcd90cdbe8ac6bb1d376f8596e587fbf # v2.70.2
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: nextest, wasm-tools
 

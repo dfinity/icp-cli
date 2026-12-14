@@ -8,10 +8,14 @@
 //! management-canister timer — so the waiting is asked for rather than done,
 //! for the same reason randomness is.
 
-use std::{future::Future, time::Duration};
+use std::{
+    future::{Future, poll_fn},
+    pin::pin,
+    task::Poll,
+    time::Duration,
+};
 
 use async_trait::async_trait;
-use futures::future::{Either, select};
 use snafu::Snafu;
 
 /// Somewhere time passes.
@@ -30,6 +34,11 @@ pub struct Elapsed {
 
 /// `future`'s output, or [`Elapsed`] when `duration` passes first.
 ///
+/// The clock starts before `future` is first polled, so what that poll does
+/// comes out of `duration`, and a wait `future` already had under way cannot
+/// end ahead of a shorter one begun here. A `future` that is ready all the
+/// same wins, as it does under `tokio::time::timeout`.
+///
 /// The future is dropped when the wait wins, as `tokio::time::timeout` drops
 /// it; whatever it was doing is abandoned rather than finished.
 pub async fn timeout<F: Future>(
@@ -37,10 +46,24 @@ pub async fn timeout<F: Future>(
     duration: Duration,
     future: F,
 ) -> Result<F::Output, Elapsed> {
-    match select(Box::pin(future), timer.sleep(duration)).await {
-        Either::Left((output, _)) => Ok(output),
-        Either::Right(((), _)) => Err(Elapsed { duration }),
-    }
+    let mut future = pin!(future);
+    let mut wait = timer.sleep(duration);
+    let mut started = false;
+    poll_fn(|cx| {
+        // Only the first poll takes the wait first, to start the clock: after
+        // that the future goes first, so a clock is never moved on to a
+        // deadline that the future, ready now, makes moot.
+        let first = !std::mem::replace(&mut started, true);
+        let elapsed = first && wait.as_mut().poll(cx).is_ready();
+        if let Poll::Ready(output) = future.as_mut().poll(cx) {
+            return Poll::Ready(Ok(output));
+        }
+        if elapsed || (!first && wait.as_mut().poll(cx).is_ready()) {
+            return Poll::Ready(Err(Elapsed { duration }));
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 #[cfg(feature = "host")]
@@ -311,6 +334,17 @@ mod tests {
         ]);
         assert_eq!(finished, 2, "every task finishes");
         assert_eq!(clock.elapsed(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_wait_already_under_way_does_not_outrun_its_timeout() {
+        use futures::FutureExt;
+        let clock = Virtual::default();
+        let mut retained = clock.sleep(Duration::from_secs(2));
+        assert!(retained.as_mut().now_or_never().is_none());
+        let result = block_on(timeout(&clock, Duration::from_secs(1), retained));
+        assert!(result.is_err(), "the 1s timeout fires before the 2s wait");
+        assert_eq!(clock.elapsed(), Duration::from_secs(1));
     }
 
     #[test]

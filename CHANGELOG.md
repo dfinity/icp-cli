@@ -8,6 +8,8 @@ air-gapped signing, extensions
 
 # Unreleased
 
+# v1.11.0
+
 * feat(project): for crate users, `icp-project`'s deploy waits for time to pass through a `Timer` on the operations `Host`, the way it already gets randomness through `Random`. A caller without a tokio runtime, such as a browser, supplies its own clock. `Host` gains a `timer` field: pass `icp_project::timer::HostTimer` (behind the `host` feature) to keep waiting on tokio as before, or `icp_project::timer::Virtual` (behind `test-util`) in tests, a clock of its own on which waits end in order without real time passing. `icp_project::operations::readiness::wait_until_serving_queries` now takes the timer as its first argument. The `icp` CLI behaves as before.
 
 # v1.10.0

@@ -80,6 +80,10 @@ pub struct Host {
     /// Source of randomness, for picking a subnet out of several
     pub random: Arc<dyn crate::random::Random>,
 
+    /// Where time passes, for an operation that has to wait for the network
+    /// rather than for a reply. See [`crate::timer::Timer`].
+    pub timer: Arc<dyn crate::timer::Timer>,
+
     /// Where to report what resolution turned up. See [`Observe`].
     pub observer: Arc<dyn Observe>,
 }
@@ -121,6 +125,7 @@ impl Host {
             wasm: Arc::new(crate::canister::wasm::UnimplementedMockFetch),
             network: Arc::new(crate::network::MockNetworkAccessor::new()),
             random: Arc::new(crate::random::FirstChoice),
+            timer: Arc::new(crate::timer::Immediate),
             observer: Arc::new(Ignore),
         }
     }

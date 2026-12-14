@@ -8,6 +8,8 @@ air-gapped signing, extensions
 
 # Unreleased
 
+* feat(project): for crate users, `icp-project`'s deploy waits for time to pass through a `Timer` on the operations `Host`, the way it already gets randomness through `Random`. A caller without a tokio runtime, such as a browser, supplies its own clock. `Host` gains a `timer` field: pass `icp_project::timer::HostTimer` (behind the `host` feature) to keep waiting on tokio as before, or `icp_project::timer::Immediate` (behind `test-util`) in tests. `icp_project::operations::readiness::wait_until_serving_queries` now takes the timer as its first argument. The `icp` CLI behaves as before.
+
 # v1.10.0
 
 * feat: `icp deploy` in `--mode auto` (the default) no longer upgrades a canister whose wasm hasn't changed. Pass `--mode upgrade` to force the upgrade; `--args` and `--args-file` also force it. Behavior change: in `auto` mode, `upgrade_args` are no longer applied on their own; when the wasm is unchanged, the canister is not upgraded and the new `upgrade_args` are not delivered until you deploy with `--mode upgrade`.

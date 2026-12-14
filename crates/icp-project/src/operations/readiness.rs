@@ -11,6 +11,7 @@ use candid::Principal;
 use snafu::Snafu;
 
 use crate::calls::{Call, CallError, CanisterCalls};
+use crate::timer::{self, Timer};
 
 /// No probe observed the canister serving queries within the wait's budget:
 /// every replica that answered saw it stopped, stopping or absent, or none
@@ -29,6 +30,9 @@ pub struct NotServingQueriesError {
 const READINESS_PROBE_METHOD: &str = "<icp-cli readiness probe>";
 
 /// Wait until the canister's *query* path consistently observes it as Running.
+///
+/// The clock is the host's ([`Timer`]): a caller without one — a browser, a
+/// canister — supplies its own, which is why nothing here names a runtime.
 ///
 /// After `start_canister` the canister is Running in the subnet's certified
 /// state, but query calls are eventually-consistent reads: each is answered by a
@@ -53,6 +57,7 @@ const READINESS_PROBE_METHOD: &str = "<icp-cli readiness probe>";
 /// The same probe stands in for `canister_status` where the caller may not be
 /// allowed to read the status: a canister that stays stopped never passes it.
 pub async fn wait_until_serving_queries(
+    timer: &dyn Timer,
     calls: &dyn CanisterCalls,
     canister_id: Principal,
 ) -> Result<(), NotServingQueriesError> {
@@ -73,7 +78,7 @@ pub async fn wait_until_serving_queries(
             // as an update, which the probe timeout below has no room for.
             let probe =
                 calls.query(Call::new(canister_id, READINESS_PROBE_METHOD, Vec::new()).direct());
-            let ready = match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
+            let ready = match timer::timeout(timer, PROBE_TIMEOUT, probe).await {
                 Ok(Ok(_)) => true,                       // replied -> Running
                 Ok(Err(err)) => is_serving_reject(&err), // non-stopped reject -> Running
                 Err(_elapsed) => false,                  // probe timed out -> inconclusive
@@ -87,11 +92,11 @@ pub async fn wait_until_serving_queries(
             } else {
                 consecutive_ready = 0;
             }
-            tokio::time::sleep(POLL_INTERVAL).await;
+            timer.sleep(POLL_INTERVAL).await;
         }
     };
 
-    match tokio::time::timeout(READINESS_BUDGET, poll).await {
+    match timer::timeout(timer, READINESS_BUDGET, poll).await {
         Ok(()) => Ok(()),
         Err(_elapsed) => NotServingQueriesSnafu {
             canister_id,

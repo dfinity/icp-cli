@@ -583,13 +583,11 @@ async fn deploy_with_empty_args_upgrades_an_unchanged_canister() {
         .stderr(contains("Already up to date").not());
 }
 
-/// Manifest arguments do not force an install. What a running canister was
-/// actually given is unknowable from here — the deploy that installed it may
-/// have run on another machine — so `init_args` and `upgrade_args` say what to
-/// pass, never whether to pass it.
+/// The first auto upgrade delivers the changed manifest arguments. The
+/// next one sees that the canister already received them and skips.
 #[cfg(unix)] // moc
 #[tokio::test]
-async fn deploy_twice_skips_an_unchanged_canister_that_takes_manifest_args() {
+async fn deploy_upgrades_only_when_manifest_args_change() {
     let ctx = TestContext::new();
 
     let project_dir = ctx.create_project_dir("icp");
@@ -629,8 +627,21 @@ async fn deploy_twice_skips_an_unchanged_canister_that_takes_manifest_args() {
         .assert()
         .success();
 
-    // Declaring `upgrade_args` no longer keeps the upgrade alive: the wasm is
-    // the same, so the canister is left running and 77 is never delivered.
+    // The module is unchanged but the upgrade argument differs from init.
+    ctx.icp()
+        .current_dir(&project_dir)
+        .args([
+            "deploy",
+            "my-canister",
+            "--yes",
+            "--environment",
+            "random-environment",
+        ])
+        .assert()
+        .success()
+        .stderr(contains("Already up to date").not());
+
+    // Repeating the same deploy now skips, even with upgrade_args present.
     ctx.icp()
         .current_dir(&project_dir)
         .args([
@@ -643,21 +654,6 @@ async fn deploy_twice_skips_an_unchanged_canister_that_takes_manifest_args() {
         .assert()
         .success()
         .stderr(contains("Already up to date: my-canister"));
-
-    // `--mode upgrade` is the way to ask for them, and does deliver them.
-    ctx.icp()
-        .current_dir(&project_dir)
-        .args([
-            "deploy",
-            "my-canister",
-            "--yes",
-            "--mode",
-            "upgrade",
-            "--environment",
-            "random-environment",
-        ])
-        .assert()
-        .success();
 
     ctx.icp()
         .current_dir(&project_dir)

@@ -1042,7 +1042,7 @@ using --args or --args-file:
 
 * `-m`, `--mode <MODE>` — Specifies the mode of canister installation.
 
-   `auto` (the default) installs into an empty canister and upgrades one that already has code — except when the canister already runs this exact wasm, in which case nothing is installed and the canister is not stopped. A manifest's `init_args` and `upgrade_args` do not change that; `--args` and `--args-file` do, even `()`. Pass `upgrade` to install regardless and re-run `post_upgrade` with the manifest's `upgrade_args`.
+   `auto` (the default) installs into an empty canister and upgrades one that already has code — except when the canister already runs this exact wasm and no argument change is detected. If deployment history records the arguments' hash, a different `upgrade_args` (or `init_args` fallback) triggers an upgrade. Without the hash, unchanged wasm is skipped. Pass `upgrade`, `--args` or `--args-file` to force installation.
 
   Default value: `auto`
 

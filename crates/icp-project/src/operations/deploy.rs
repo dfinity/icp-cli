@@ -386,7 +386,12 @@ pub async fn deploy(
             // the very module it already runs. A missing artifact is no skip;
             // the install reports it.
             let unchanged = match host.artifacts.lookup(name).await {
-                Ok(wasm) => plan.is_unchanged_upgrade(&wasm),
+                Ok(wasm) if plan.is_unchanged_upgrade(&wasm) => {
+                    plan.check_deployment_args(calls.as_ref(), cid, args_bytes.as_deref())
+                        .await;
+                    !plan.args_changed
+                }
+                Ok(_) => false,
                 Err(_) => false,
             };
 

@@ -468,12 +468,12 @@ reinstalled; `upgrade_args` are passed when it is upgraded. A canister that
 omits `upgrade_args` is upgraded with its `init_args`. Both fields take the same
 forms, and `--args` / `--args-file` on `icp deploy` override either of them.
 
-These fields say *what to pass*, never *whether to install*. Declaring either
-does not make `icp deploy` upgrade a canister whose WASM has not changed — such
-a canister is not upgraded, and not stopped, either way. See
+When the WASM is unchanged, auto mode upgrades if the encoded arguments
+differ from the recorded hash for the latest deployment. If the hash is
+unavailable, auto mode skips the upgrade. See
 [Unchanged WASM](../concepts/build-deploy-sync.md#unchanged-wasm).
 
-So **changing only `upgrade_args` has no effect until you ask for the upgrade**:
+To apply the arguments even when the history is unavailable, run
 
 ```bash
 icp deploy --mode upgrade

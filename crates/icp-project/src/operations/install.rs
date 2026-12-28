@@ -1,14 +1,14 @@
-use candid::Encode;
 use candid::Principal;
+use candid::{CandidType, Decode, Deserialize, Encode, Reserved};
 use futures::{StreamExt, stream::FuturesOrdered};
 use ic_management_canister_types::{
-    CanisterId, CanisterIdRecord, CanisterInstallMode, CanisterStatusType, ChunkHash,
-    ClearChunkStoreArgs, InstallChunkedCodeArgs, InstallCodeArgs, UpgradeFlags, UploadChunkArgs,
-    WasmMemoryPersistence,
+    CanisterId, CanisterIdRecord, CanisterInfoArgs, CanisterInstallMode, CanisterStatusType,
+    ChunkHash, ClearChunkStoreArgs, InstallChunkedCodeArgs, InstallCodeArgs, UpgradeFlags,
+    UploadChunkArgs, WasmMemoryPersistence,
 };
 use icp_events::TaskOutcome;
 
-use crate::calls::{CanisterCalls, TypedCallError};
+use crate::calls::{Call, CanisterCalls, TypedCallError};
 use crate::operations::task::{Reporter, Task};
 use sha2::{Digest, Sha256};
 use snafu::{ResultExt, Snafu};
@@ -75,9 +75,8 @@ pub struct InstallManyError {
 
 /// What is known about the install about to happen.
 ///
-/// Everything but [`Self::args_named`] is read from the one `canister_status`
-/// call [`resolve_install_mode_and_status`] already has to make; that one is
-/// left `false` there, for the caller to set.
+/// The initial plan comes from `canister_status`. Deploy resolves the
+/// arguments and checks the most recent deployment before deciding to skip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallPlan {
     /// The mode the install will run in.
@@ -100,9 +99,11 @@ pub struct InstallPlan {
     /// or `--args-file`) rather than taken from the manifest. Like a named
     /// mode, they are an instruction: an install carrying them is never
     /// skipped, even when they are an empty `()`, so they imply `--mode
-    /// upgrade`. Arguments from the manifest carry no such weight — see
-    /// [`Self::is_unchanged_upgrade`].
+    /// upgrade`. For manifest arguments see [`Self::args_changed`].
     pub args_named: bool,
+
+    /// The network recorded different argument bytes for this same module.
+    pub args_changed: bool,
 }
 
 /// Resolve a mode string ("auto", "install", "reinstall", "upgrade") into an
@@ -144,6 +145,7 @@ pub async fn resolve_install_mode_and_status(
         module_hash,
         mode_inferred,
         args_named: false,
+        args_changed: false,
     })
 }
 
@@ -154,40 +156,120 @@ pub struct ResolveInstallModeError {
     source: TypedCallError,
 }
 
+// ic-management-canister-types 0.9 omits args_hash. Decode just the fields
+// we need, allowing older replicas to omit the optional hash.
+#[derive(CandidType, Deserialize)]
+struct DeploymentHistory {
+    module_hash: Option<Vec<u8>>,
+    recent_changes: Vec<HistoryEntry>,
+}
+
+#[derive(CandidType, Deserialize)]
+struct HistoryEntry {
+    details: Option<HistoryDetails>,
+}
+
+#[derive(CandidType, Deserialize)]
+enum HistoryDetails {
+    #[serde(rename = "code_deployment")]
+    CodeDeployment {
+        module_hash: Vec<u8>,
+        args_hash: Option<Vec<u8>>,
+    },
+    #[serde(rename = "controllers_change")]
+    ControllersChange(Reserved),
+    #[serde(rename = "settings_change")]
+    SettingsChange(Reserved),
+    #[serde(rename = "rename_canister")]
+    RenameCanister(Reserved),
+    #[serde(rename = "creation")]
+    Creation(Reserved),
+    #[serde(rename = "code_uninstall")]
+    CodeUninstall,
+    #[serde(rename = "load_snapshot")]
+    LoadSnapshot(Reserved),
+}
+
+impl DeploymentHistory {
+    fn args_changed(&self, module: &[u8], args: Option<&[u8]>) -> bool {
+        self.latest_args_hash(module).is_some_and(|hash| {
+            let digest = match args {
+                Some(bytes) => Sha256::digest(bytes),
+                None => Sha256::digest(empty_args()),
+            };
+            hash != digest.as_slice()
+        })
+    }
+
+    fn latest_args_hash(&self, module: &[u8]) -> Option<&[u8]> {
+        if self.module_hash.as_deref()? != module {
+            return None;
+        }
+        // Oldest first on the wire. Never fall through to a previous
+        // deployment when the newest hash is absent or a snapshot was loaded.
+        for entry in self.recent_changes.iter().rev() {
+            match entry.details.as_ref()? {
+                HistoryDetails::ControllersChange(_)
+                | HistoryDetails::SettingsChange(_)
+                | HistoryDetails::RenameCanister(_) => continue,
+                HistoryDetails::CodeDeployment {
+                    module_hash,
+                    args_hash,
+                } if module_hash == module => {
+                    return args_hash.as_deref().filter(|hash| hash.len() == 32);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+}
+
+fn empty_args() -> Vec<u8> {
+    Encode!().unwrap()
+}
+
 impl InstallPlan {
-    /// Whether an install would put back exactly what the canister already runs.
-    ///
-    /// An upgrade that reinstalls the identical module with no arguments is
-    /// indistinguishable from doing nothing — except that the upgrade has to stop
-    /// the canister first, taking it out of service for the length of the install.
-    /// Redeploying a project whose frontend assets changed but whose wasm did not
-    /// is the ordinary case, so that outage buys nothing and the upgrade is
-    /// skipped.
-    ///
-    /// Three things must hold, and each is a case where the upgrade is *not* a
-    /// no-op or was asked for anyway:
-    ///
-    /// - **the mode was inferred.** `--mode upgrade` is an instruction, not a
-    ///   guess, and it is also how a caller forces `post_upgrade` to run again
-    ///   — which is what someone who changed only `upgrade_args` wants.
-    /// - **the module hashes match.** Compared against the hash the canister
-    ///   reports, so a module installed by anything else counts too.
-    /// - **no arguments were named on the command line.** See
-    ///   [`Self::args_named`].
-    ///
-    /// A manifest's `init_args` and `upgrade_args` are deliberately not
-    /// consulted. They say *what to pass*, never *whether to install*: which
-    /// arguments a running canister actually received is not knowable from
-    /// here, because the deploy that installed it may have run on another
-    /// machine, from another branch, or against a manifest since edited. A
-    /// manifest declaring them is no evidence that an upgrade would change
-    /// anything, so only arguments named on this invocation count.
-    ///
-    /// Callers check this before anything an install that will not happen should
-    /// not cost, such as the Candid compatibility check.
+    /// Consult history only for an otherwise skippable deploy. Carry the
+    /// decision into installation so the compatibility check and the install
+    /// use the same answer even when the history changes between phases.
+    pub(crate) async fn check_deployment_args(
+        &mut self,
+        calls: &dyn CanisterCalls,
+        canister_id: Principal,
+        args: Option<&[u8]>,
+    ) {
+        let Some(module) = self.module_hash.as_deref() else {
+            return;
+        };
+        let request = CanisterInfoArgs {
+            canister_id,
+            // Request the full retained history, including later settings changes.
+            num_requested_changes: Some(20),
+        };
+        let call =
+            Call::management("canister_info", canister_id, Encode!(&request).unwrap()).direct();
+        let history = match calls.query(call).await {
+            Ok(bytes) => Decode!(&bytes, DeploymentHistory),
+            Err(err) => {
+                debug!("No deployment history for {canister_id}: {err}");
+                return;
+            }
+        };
+        match history {
+            Ok(history) => self.args_changed = history.args_changed(module, args),
+            Err(err) => debug!("Cannot decode deployment history for {canister_id}: {err}"),
+        }
+    }
+
+    /// Only auto upgrades of identical code can be skipped. Explicit arguments
+    /// always force installation. For manifest arguments, a known mismatch with
+    /// the last deployment does too. Missing history preserves the WASM-only
+    /// decision on older networks.
     pub fn is_unchanged_upgrade(&self, wasm: &[u8]) -> bool {
         self.mode_inferred
             && !self.args_named
+            && !self.args_changed
             && matches!(self.mode, CanisterInstallMode::Upgrade(_))
             && self.module_hash.as_deref() == Some(Sha256::digest(wasm).as_slice())
     }
@@ -201,8 +283,8 @@ const UNCHANGED_REASON: &str = "wasm unchanged";
 pub enum InstallOutcome {
     /// Code was installed.
     Installed,
-    /// Nothing was done: the canister already runs this module and no install
-    /// arguments accompanied it. See [`InstallPlan::is_unchanged_upgrade`].
+    /// The module already runs and no arguments require an upgrade.
+    /// See [`InstallPlan::is_unchanged_upgrade`].
     SkippedUnchanged,
 }
 
@@ -285,9 +367,7 @@ async fn do_install_operation(
     const ENCODING_OVERHEAD: usize = 500;
 
     let cid = CanisterId::from(*canister_id);
-    let arg = init_args
-        .map(|a| a.to_vec())
-        .unwrap_or_else(|| Encode!().unwrap());
+    let arg = init_args.map(|a| a.to_vec()).unwrap_or_else(empty_args);
 
     // Calculate total install message size
     let total_install_size = wasm.len() + arg.len() + ENCODING_OVERHEAD;
@@ -522,7 +602,113 @@ mod tests {
             module_hash: hash_of(wasm),
             mode_inferred: true,
             args_named: false,
+            args_changed: false,
         }
+    }
+
+    fn deployment(args: Option<&[u8]>) -> HistoryEntry {
+        HistoryEntry {
+            details: Some(HistoryDetails::CodeDeployment {
+                module_hash: Sha256::digest(WASM).to_vec(),
+                args_hash: args.and_then(hash_of),
+            }),
+        }
+    }
+
+    #[test]
+    fn compares_encoded_args_with_the_latest_deployment_before_controller_changes() {
+        let first = Encode!(&"hello").unwrap();
+        let latest = Encode!(&"hi").unwrap();
+        let history = DeploymentHistory {
+            module_hash: hash_of(WASM),
+            recent_changes: vec![
+                deployment(Some(&first)),
+                deployment(Some(&latest)),
+                HistoryEntry {
+                    details: Some(HistoryDetails::ControllersChange(Reserved)),
+                },
+                HistoryEntry {
+                    details: Some(HistoryDetails::SettingsChange(Reserved)),
+                },
+            ],
+        };
+        let history = Decode!(&Encode!(&history).unwrap(), DeploymentHistory).unwrap();
+        let mut plan = inferred_upgrade_of(WASM);
+        let module = plan.module_hash.as_deref().unwrap();
+        assert!(!history.args_changed(module, Some(&latest)));
+        plan.args_changed = history.args_changed(module, Some(&first));
+        assert!(!plan.is_unchanged_upgrade(WASM));
+    }
+
+    #[test]
+    fn decodes_deployment_records_with_and_without_the_optional_hash() {
+        // The replica sends a plain variant for details. The projection
+        // accepts that as well as the optional field in older client types.
+        for (field, present) in [
+            (
+                r#"; args_hash = opt blob "0123456789abcdef0123456789abcdef""#,
+                true,
+            ),
+            ("", false),
+        ] {
+            let wire = format!(
+                r#"(record {{
+                module_hash = opt blob "wasm";
+                recent_changes = vec {{ record {{
+                    canister_version = 3 : nat64;
+                    details = variant {{ code_deployment = record {{
+                        mode = variant {{ upgrade }};
+                        module_hash = blob "wasm"{field}
+                    }} }}
+                }} }}
+            }})"#
+            );
+            let bytes = candid_parser::parse_idl_args(&wire)
+                .unwrap()
+                .to_bytes()
+                .unwrap();
+            let history = Decode!(&bytes, DeploymentHistory).unwrap();
+            assert_eq!(history.latest_args_hash(b"wasm").is_some(), present);
+        }
+    }
+
+    #[test]
+    fn missing_args_are_compared_as_the_empty_candid_tuple() {
+        let history = DeploymentHistory {
+            module_hash: hash_of(WASM),
+            recent_changes: vec![deployment(Some(&Encode!().unwrap()))],
+        };
+        let module = history.module_hash.as_deref().unwrap();
+        assert!(!history.args_changed(module, None));
+        assert!(history.args_changed(module, Some(&[])));
+    }
+
+    #[test]
+    fn missing_or_stale_history_never_forces_an_upgrade() {
+        let module = Sha256::digest(WASM);
+        let mut history = DeploymentHistory {
+            module_hash: hash_of(WASM),
+            recent_changes: vec![],
+        };
+        assert!(!history.args_changed(&module, None));
+        history.recent_changes.push(deployment(Some(b"old")));
+        for latest in [
+            deployment(None),
+            HistoryEntry { details: None },
+            HistoryEntry {
+                details: Some(HistoryDetails::LoadSnapshot(Reserved)),
+            },
+            HistoryEntry {
+                details: Some(HistoryDetails::CodeUninstall),
+            },
+        ] {
+            history.recent_changes.push(latest);
+            assert!(!history.args_changed(&module, None));
+            history.recent_changes.pop();
+        }
+        history.module_hash = hash_of(OTHER_WASM);
+        assert!(!history.args_changed(&module, None));
+        assert!(!history.args_changed(&Sha256::digest(OTHER_WASM), None));
     }
 
     #[test]

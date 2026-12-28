@@ -107,7 +107,7 @@ When the canister already exists and the WASM has changed:
 
 Stopping the canister before upgrading ensures no messages are being processed during the code swap, preventing potential data inconsistencies.
 
-When the WASM has *not* changed, steps 2 through 4 are skipped: nothing is installed and the canister is not stopped, so one that was running keeps running. See [Unchanged WASM](#unchanged-wasm) for the exact rule and how to override it.
+When auto mode detects no change to the WASM or install arguments, it skips steps 2 through 4. Nothing is installed and the canister is not stopped, so one that was running keeps running. See [Unchanged WASM](#unchanged-wasm) for the exact rule and how to override it.
 
 ## Sync Phase
 
@@ -181,7 +181,7 @@ The `icp deploy` command is a composite command that executes multiple steps in 
 
    This step enables canisters to discover each other without hardcoding IDs. See [Canister Discovery](canister-discovery.md) for details.
 4. **Update Settings** — Apply canister settings (controllers, memory allocation, compute allocation, etc.)
-5. **Install** — Install WASM code into canisters (skipped when the canister already runs this WASM — see [Unchanged WASM](#unchanged-wasm))
+5. **Install** — Install WASM code into canisters (skipped when no code or argument change is detected — see [Unchanged WASM](#unchanged-wasm))
 6. **Sync** — Run post-deployment steps like asset uploads (only if sync steps are configured)
 
 ### Initial vs Follow-up Deployments
@@ -195,8 +195,8 @@ The `icp deploy` command is a composite command that executes multiple steps in 
 **Subsequent deployments:**
 - Skip the canister creation
 - Settings and Canister Environment Variables are applied if they've changed.
-- If the WASM changed, canisters are stopped, the code is upgraded (preserving canister state), then canisters are restarted
-- If the WASM did not change, nothing is installed and the canister is not stopped — see [Unchanged WASM](#unchanged-wasm)
+- If the WASM or recorded arguments changed, canisters are stopped, the code is upgraded (preserving canister state), then canisters are restarted
+- If neither change is detected, nothing is installed and the canister is not stopped — see [Unchanged WASM](#unchanged-wasm)
 
 Unlike `icp canister create` (which prints "already exists" and exits), `icp deploy` silently skips creation for existing canisters and continues with the remaining steps.
 
@@ -206,7 +206,7 @@ The `--mode` flag controls how WASM is installed:
 
 ```bash
 # Auto (default) — install for new canisters, upgrade for existing,
-# and skip entirely when the WASM has not changed
+# skip installation when no code or argument change is detected
 icp deploy
 
 # Install — only works on empty canisters
@@ -222,7 +222,8 @@ icp deploy --mode reinstall
 ### Unchanged WASM
 
 Under the default `--mode auto`, `icp deploy` does not upgrade a canister that
-already runs the WASM being deployed. It reports the canister as skipped and
+already runs the WASM being deployed unless it detects different install
+arguments or you explicitly supply arguments. It reports the canister as skipped and
 moves on:
 
 ```
@@ -240,7 +241,7 @@ or asset canister: its contents change on every deploy, but its WASM does not,
 and those contents are uploaded by the [sync phase](#sync-phase), which needs
 the canister *running*.
 
-A deploy skips the install only when all three of these hold:
+A deploy skips the install only when all four of these hold:
 
 1. **The mode was inferred**, i.e. `--mode auto` (the default). A mode you name
    explicitly is an instruction and is always carried out.
@@ -250,27 +251,29 @@ A deploy skips the install only when all three of these hold:
 3. **No arguments were given on the command line.** `--args` and `--args-file`
    imply `--mode upgrade`, even `--args '()'`: arguments you just typed are
    always delivered rather than silently dropped.
+4. **No argument change was detected.** The last deployment's argument hash
+   either matches the bytes that would be passed now or is unavailable.
 
 Every other phase of the deploy runs as usual. Settings and canister
 environment variables are still applied, and sync steps still run, so a
 frontend's assets are uploaded whether or not its WASM changed.
 
-#### Manifest install arguments do not affect the decision
+#### Manifest install arguments
 
-`init_args` and `upgrade_args` in your manifest say *what to pass*, never
-*whether to install*. A canister that declares them is skipped like any other
-when its WASM has not changed.
+When the WASM matches, `icp deploy` checks the latest code deployment in
+`canister_info` for the SHA-256 hash of the arguments it received. A different
+hash triggers an upgrade even with unchanged code. The comparison uses the
+encoded bytes of `upgrade_args`, falling back to `init_args` and then to an
+empty Candid tuple. Different encodings of equivalent values can trigger an
+upgrade.
 
-This is deliberate. icp-cli cannot know which arguments the running canister
-actually received: the deploy that installed it may have run on another
-machine, from another branch, or against a manifest that has since been edited.
-The manifest is therefore no evidence that an upgrade would change anything,
-and treating it as evidence would mean upgrading on every deploy for any
-canister that declares an argument.
+For example, if the first install passed `init_args` and the manifest gives
+different `upgrade_args`, the next deploy applies those arguments once.
+Repeating the deploy with the same arguments skips the upgrade.
 
-The consequence is that **changing only `upgrade_args` needs `--mode upgrade`**.
-Editing that field changes nothing the deploy can detect, so nothing happens
-until you ask for the upgrade.
+If the history query fails, the latest deployment is missing, or it has no
+argument hash, auto mode keeps the WASM-only rule. Use `--mode upgrade` to
+guarantee delivery in that case.
 
 #### Forcing an upgrade
 
@@ -281,8 +284,7 @@ icp deploy --mode upgrade
 ```
 
 The upgrade uses the manifest's `upgrade_args`, falling back to its `init_args`.
-Use it when you have changed `upgrade_args`, or when you want `post_upgrade` to
-run again for any other reason — for example when the canister reads its
+Use it when you want `post_upgrade` to run again — for example when the canister reads its
 [canister environment variables](canister-discovery.md) or other settings at
 upgrade time and caches them, and you have changed one.
 

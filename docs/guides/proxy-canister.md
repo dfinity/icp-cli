@@ -11,7 +11,7 @@ The IC protocol imposes two constraints on external clients (CLI tools, scripts,
 
 1. **Clients cannot attach cycles to calls.** Only canisters can fund inter-canister calls with cycles. A canister method that charges cycles for execution is therefore unreachable directly from a CLI tool.
 
-2. **Some management canister methods are canister-only.** Certain [`aaaaa-aa` management canister](https://docs.internetcomputer.org/references/management-canister) methods — like `canister_info` or `raw_rand` — can only be called by other canisters, not by external clients.
+2. **Some management canister methods are canister-only.** Only canisters can call certain [`aaaaa-aa` management canister](https://docs.internetcomputer.org/references/management-canister) methods such as `raw_rand` and `create_canister`.
 
 The proxy canister solves both constraints. It accepts a `proxy` method call from an authorized caller, then forwards the call to the target canister as a canister-to-canister call. Cycles are deducted from the proxy's own balance and attached to the forwarded call.
 
@@ -26,8 +26,14 @@ flowchart LR
 You need a proxy canister whenever you:
 
 - **Attach cycles to a call** — for example, topping up a canister or calling a pay-per-use method.
-- **Call a management canister method** that is restricted to canister callers (e.g. `canister_info`, `raw_rand`, `create_canister`, `install_chunked_code`).
+- **Call a management canister method** that is restricted to canister callers (e.g. `raw_rand`, `create_canister`).
 - **Run icp-cli against IC mainnet** and need cycles-funded operations.
+
+Reading deployment history with `canister_info` does not require a proxy.
+The [IC interface specification](https://docs.internetcomputer.org/references/ic-interface-spec/management-canister/)
+allows external clients to call it directly as a query. The network rejects
+ingress updates to this method. `icp deploy` uses a query for this check even
+when you supply `--proxy` for the installation.
 
 ## Local Development: Automatic Proxy
 

@@ -229,6 +229,18 @@ fn empty_args() -> Vec<u8> {
     Encode!().unwrap()
 }
 
+// Since IC interface spec 0.67.0, external callers can query canister_info
+// directly. Ingress updates are still rejected. Route the public query to
+// the target's subnet even if a proxy is configured for the install.
+fn deployment_history_query(canister_id: Principal) -> Call {
+    let request = CanisterInfoArgs {
+        canister_id,
+        // Include changes made after deployment, e.g. a controller change.
+        num_requested_changes: Some(20),
+    };
+    Call::management("canister_info", canister_id, Encode!(&request).unwrap()).direct()
+}
+
 impl InstallPlan {
     /// Consult history only for an otherwise skippable deploy. Carry the
     /// decision into installation so the compatibility check and the install
@@ -242,14 +254,7 @@ impl InstallPlan {
         let Some(module) = self.module_hash.as_deref() else {
             return;
         };
-        let request = CanisterInfoArgs {
-            canister_id,
-            // Request the full retained history, including later settings changes.
-            num_requested_changes: Some(20),
-        };
-        let call =
-            Call::management("canister_info", canister_id, Encode!(&request).unwrap()).direct();
-        let history = match calls.query(call).await {
+        let history = match calls.query(deployment_history_query(canister_id)).await {
             Ok(bytes) => Decode!(&bytes, DeploymentHistory),
             Err(err) => {
                 debug!("No deployment history for {canister_id}: {err}");
@@ -613,6 +618,21 @@ mod tests {
                 args_hash: args.and_then(hash_of),
             }),
         }
+    }
+
+    #[test]
+    fn history_query_targets_the_deployed_canister_without_a_proxy() {
+        use crate::calls::{Authority, RouteTo};
+
+        let target = Principal::from_slice(&[1, 2, 3]);
+        let query = deployment_history_query(target);
+        assert_eq!(query.canister, Principal::management_canister());
+        assert_eq!(query.method, "canister_info");
+        assert_eq!(query.route, RouteTo::Canister(target));
+        assert_eq!(query.authority, Authority::Direct);
+        let args = Decode!(&query.arg, CanisterInfoArgs).unwrap();
+        assert_eq!(args.canister_id, target);
+        assert_eq!(args.num_requested_changes, Some(20));
     }
 
     #[test]

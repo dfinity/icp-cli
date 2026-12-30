@@ -209,6 +209,9 @@ pub(crate) enum WebAuthRecvError {
     #[snafu(display("failed to run local callback server"))]
     ServeServer { source: std::io::Error },
 
+    #[snafu(display("the local callback server stopped before the browser sent a delegation"))]
+    ServerStopped,
+
     #[snafu(display("failed to fetch `{url}`"))]
     FetchDiscovery { url: String, source: reqwest::Error },
 
@@ -325,11 +328,11 @@ pub(crate) async fn recv_delegation(
         url.to_string()
     };
 
-    let (chain_tx, mut chain_rx) = oneshot::channel::<Result<DelegationChain, ()>>();
+    let (chain_tx, chain_rx) = oneshot::channel::<Result<DelegationChain, ()>>();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     // In-flight events the handler reports while still listening (e.g. a
     // mismatch that the user can retry), so the CLI isn't silent during retries.
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<CallbackEvent>();
+    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<CallbackEvent>();
 
     // chain_tx is wrapped in an Option so the handler can take ownership.
     let state = CallbackState {
@@ -380,35 +383,56 @@ pub(crate) async fn recv_delegation(
     spinner.println(format!("{} Browser opened", green_check()));
     spinner.set_message("Linking web-based identity");
     spinner.enable_steady_tick(Duration::from_millis(80));
-    let mut serve_fut = std::pin::pin!(serve.into_future());
-    let result = loop {
+    let result = wait_for_callback(
+        serve.into_future(),
+        chain_rx,
+        event_rx,
+        |event| match event {
+            CallbackEvent::Mismatch => spinner.println(
+                "  That identity doesn't match the one linked to this identity. \
+             Choose the correct identity in the browser to try again.",
+            ),
+        },
+    )
+    .await;
+
+    match &result {
+        // Leaves a checked "✓ Linking web-based identity" line (the final
+        // tick of the spinner style).
+        Ok(_) => spinner.finish_with_message("Linking web-based identity"),
+        Err(_) => spinner.finish_and_clear(),
+    }
+    result
+}
+
+/// Drives the callback server until the handler has a final result, passing
+/// the events it reports in the meantime to `on_event`.
+///
+/// `finish` sends the result and only then stops the server, so `serve` ending
+/// does not mean there is no result: the server can stop before this task next
+/// runs, or between polling `chain_rx` and `serve`. The result is therefore
+/// read from `chain_rx` whichever of the two is seen first.
+async fn wait_for_callback(
+    serve: impl Future<Output = std::io::Result<()>>,
+    mut chain_rx: oneshot::Receiver<Result<DelegationChain, ()>>,
+    mut event_rx: tokio::sync::mpsc::UnboundedReceiver<CallbackEvent>,
+    mut on_event: impl FnMut(CallbackEvent),
+) -> Result<DelegationChain, WebAuthRecvError> {
+    let mut serve = std::pin::pin!(serve);
+    let received = loop {
         tokio::select! {
-            res = &mut serve_fut => {
+            res = &mut serve => {
                 res.context(ServeServerSnafu)?;
-                panic!("receiving server ended unexpectedly");
+                break chain_rx.try_recv().ok();
             }
-            Some(event) = event_rx.recv() => match event {
-                CallbackEvent::Mismatch => spinner.println(
-                    "  That identity doesn't match the one linked to this identity. \
-                     Choose the correct identity in the browser to try again.",
-                ),
-            },
-            chain = &mut chain_rx => break chain,
+            Some(event) = event_rx.recv() => on_event(event),
+            chain = &mut chain_rx => break chain.ok(),
         }
     };
 
-    match result.expect("sender only dropped after sending") {
-        Ok(chain) => {
-            // Leaves a checked "✓ Linking web-based identity" line (the final
-            // tick of the spinner style).
-            spinner.finish_with_message("Linking web-based identity");
-            Ok(chain)
-        }
-        Err(()) => {
-            spinner.finish_and_clear();
-            InvalidDelegationSnafu.fail()
-        }
-    }
+    received
+        .context(ServerStoppedSnafu)?
+        .map_err(|()| WebAuthRecvError::InvalidDelegation)
 }
 
 /// A green `✓`, or a plain one when color is disabled or stderr isn't a TTY —
@@ -511,4 +535,96 @@ async fn handle_callback(
 
     finish(&state, Ok(chain));
     Redirect::to(&state.success_url).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    /// `select!` picks at random between branches that are ready together, so
+    /// one pass proves little: the chance of never picking a given one of two
+    /// branches in this many tries is negligible.
+    const SELECT_ATTEMPTS: usize = 100;
+
+    fn chain() -> DelegationChain {
+        DelegationChain {
+            public_key: "abcd".to_string(),
+            delegations: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn delegation_is_returned_when_server_has_already_stopped() {
+        for _ in 0..SELECT_ATTEMPTS {
+            let (chain_tx, chain_rx) = oneshot::channel();
+            let (_event_tx, event_rx) = mpsc::unbounded_channel();
+            chain_tx.send(Ok(chain())).unwrap();
+
+            let received = wait_for_callback(async { Ok(()) }, chain_rx, event_rx, |_| {})
+                .await
+                .unwrap();
+            assert_eq!(received.public_key, chain().public_key);
+        }
+    }
+
+    #[tokio::test]
+    async fn delegation_is_returned_when_sent_while_server_is_polled() {
+        for _ in 0..SELECT_ATTEMPTS {
+            let (chain_tx, chain_rx) = oneshot::channel();
+            let (_event_tx, event_rx) = mpsc::unbounded_channel();
+            // The result lands and the server stops within a single poll.
+            let serve = async move {
+                chain_tx.send(Ok(chain())).unwrap();
+                Ok(())
+            };
+
+            let received = wait_for_callback(serve, chain_rx, event_rx, |_| {})
+                .await
+                .unwrap();
+            assert_eq!(received.public_key, chain().public_key);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_delegation_is_reported_when_server_has_already_stopped() {
+        for _ in 0..SELECT_ATTEMPTS {
+            let (chain_tx, chain_rx) = oneshot::channel();
+            let (_event_tx, event_rx) = mpsc::unbounded_channel();
+            chain_tx.send(Err(())).unwrap();
+
+            let error = wait_for_callback(async { Ok(()) }, chain_rx, event_rx, |_| {})
+                .await
+                .unwrap_err();
+            assert!(matches!(error, WebAuthRecvError::InvalidDelegation));
+        }
+    }
+
+    #[tokio::test]
+    async fn server_stopping_without_a_result_is_an_error() {
+        let (_chain_tx, chain_rx) = oneshot::channel();
+        let (_event_tx, event_rx) = mpsc::unbounded_channel();
+
+        let error = wait_for_callback(async { Ok(()) }, chain_rx, event_rx, |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(error, WebAuthRecvError::ServerStopped));
+    }
+
+    #[tokio::test]
+    async fn mismatch_is_reported_and_the_retry_is_still_received() {
+        let (chain_tx, chain_rx) = oneshot::channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        event_tx.send(CallbackEvent::Mismatch).unwrap();
+
+        // The retry only arrives once the mismatch has been reported.
+        let mut chain_tx = Some(chain_tx);
+        let received = wait_for_callback(std::future::pending(), chain_rx, event_rx, |event| {
+            assert!(matches!(event, CallbackEvent::Mismatch));
+            chain_tx.take().unwrap().send(Ok(chain())).unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(received.public_key, chain().public_key);
+    }
 }
